@@ -405,6 +405,46 @@ pub struct BloatEntry {
     pub actions: Vec<Action>,
 }
 
+// ---------- Готовые сборки (catalog/builds.toml) ----------
+
+#[derive(Debug, Deserialize)]
+pub struct BuildCatalog {
+    #[serde(default)]
+    pub build: Vec<BuildPreset>,
+}
+
+/// С чего начинается сборка.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildBase {
+    /// То, что WinForge включает при запуске.
+    #[default]
+    Recommended,
+    /// Пустой выбор.
+    None,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BuildPreset {
+    pub id: String,
+    #[serde(default)]
+    pub icon: String,
+    pub name: Loc,
+    #[serde(default)]
+    pub description: Loc,
+    #[serde(default)]
+    pub base: BuildBase,
+    /// id пунктов, которые сборка включает поверх основы.
+    #[serde(default)]
+    pub add: Vec<String>,
+    /// id пунктов, которые сборка снимает с основы.
+    #[serde(default)]
+    pub remove: Vec<String>,
+    /// Набор программ из apps.toml (поле `presets`), добавляется к основе.
+    #[serde(default)]
+    pub apps: String,
+}
+
 // ---------- Загрузка ----------
 
 pub struct Catalogs {
@@ -415,6 +455,7 @@ pub struct Catalogs {
     pub cleaner: TweakCatalog,
     pub registry: TweakCatalog,
     pub integrator: TweakCatalog,
+    pub builds: BuildCatalog,
 }
 
 impl Catalogs {
@@ -457,6 +498,7 @@ const EMBEDDED_BLOAT: &str = include_str!("../catalog/bloat.toml");
 const EMBEDDED_CLEANER: &str = include_str!("../catalog/cleaner.toml");
 const EMBEDDED_REGISTRY: &str = include_str!("../catalog/registry.toml");
 const EMBEDDED_INTEGRATOR: &str = include_str!("../catalog/integrator.toml");
+const EMBEDDED_BUILDS: &str = include_str!("../catalog/builds.toml");
 
 impl Catalogs {
     /// Загружает каталоги. Возвращает также список ошибок разбора файлов с диска
@@ -471,6 +513,7 @@ impl Catalogs {
             cleaner: load_one("cleaner.toml", EMBEDDED_CLEANER, &mut errors),
             registry: load_one("registry.toml", EMBEDDED_REGISTRY, &mut errors),
             integrator: load_one("integrator.toml", EMBEDDED_INTEGRATOR, &mut errors),
+            builds: load_one("builds.toml", EMBEDDED_BUILDS, &mut errors),
         };
         catalogs.fill_details();
         (catalogs, errors)
@@ -514,6 +557,7 @@ mod tests {
             cleaner: toml::from_str(EMBEDDED_CLEANER).expect("cleaner.toml"),
             registry: toml::from_str(EMBEDDED_REGISTRY).expect("registry.toml"),
             integrator: toml::from_str(EMBEDDED_INTEGRATOR).expect("integrator.toml"),
+            builds: toml::from_str(EMBEDDED_BUILDS).expect("builds.toml"),
         };
         c.fill_details();
         c
@@ -547,6 +591,10 @@ mod tests {
         for g in &c.bloat.group {
             out.push((g.id.clone(), &g.name));
             out.push((g.id.clone(), &g.description));
+        }
+        for b in &c.builds.build {
+            out.push((b.id.clone(), &b.name));
+            out.push((b.id.clone(), &b.description));
         }
         for a in &c.bloat.app {
             out.push((a.id.clone(), &a.name));

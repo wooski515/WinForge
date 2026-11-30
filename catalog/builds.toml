@@ -1,0 +1,66 @@
+# Готовые сборки на главной: одна кнопка отмечает пункты во всех разделах.
+# Сборка заменяет все галочки (твики, удаление, программы); язык, образ и
+# учётную запись не трогает.
+#
+#   base = "recommended" — начать с того, что WinForge включает при запуске
+#          (пункты с recommended = true и программы набора "base");
+#   base = "none"        — начать с пустого выбора.
+#   add / remove         — id пунктов из privacy/system/bloat/cleaner/…;
+#   apps                 — набор программ из apps.toml (поле presets), добавляется.
+#
+# Сборки только для новой Windows: выбор переключает в «Зібрати нову Windows».
+# В add нельзя «небезпечні» пункты, защиту (sec-*) и режимы обновлений (upd-*): такие
+# id пропускаются и при загрузке, а тест проверяет итоговый выбор каждой сборки.
+# Основа "recommended" содержит sec-bitlocker и sec-smb1 — как и запуск программы.
+
+[[build]]
+id = "recommended"
+icon = "⭐"
+name = { uk = "Рекомендована", en = "Recommended" }
+description = { uk = "Те, що WinForge вмикає з самого початку: без телеметрії й реклами, зайві застосунки прибрано, базові програми додано.", en = "What WinForge turns on from the start: no telemetry or ads, junk apps removed, basic programs added." }
+base = "recommended"
+
+# Список удалений сверен с tiny11maker.ps1 (ветка tiny11WinUI, выпуск 09-07-25).
+# Edge не удаляем: у нас это «небезпечний» пункт. Поэтому и не «як tiny11».
+[[build]]
+id = "minimal"
+icon = "🗑"
+name = { uk = "Мінімальна", en = "Minimal" }
+description = { uk = "Рекомендована + видалення за списком tiny11: Xbox, Paint, Камера, Нотатки, Будильник, To Do, Медіапрогравач, «Зв'язок із телефоном», OneDrive із забороною, Dolby, Intel, веб-доповнення «Пуску». «Пуск» — лише з базовими закріпленнями. Edge лишається. Сам образ від цього не меншає.", en = "Recommended + removals from the tiny11 list: Xbox, Paint, Camera, Sticky Notes, Clock, To Do, Media Player, Phone Link, OneDrive with a block, Dolby, Intel, Start menu web companions. Start keeps only basic pins. Edge stays. The image itself doesn't get smaller." }
+base = "recommended"
+add = [
+  "rm-xbox",
+  "rm-paint",
+  "rm-camera",
+  "rm-stickynotes",
+  "rm-alarms",
+  "rm-todo",
+  "rm-phone",
+  "rm-mediaplayer",
+  "rm-startexperiences",
+  "rm-oem-dolby",
+  "rm-oem-intel",
+  "rm-onedrive",
+  "rm-onedrive-block",
+  "tb-startpins",
+]
+
+# Из группы «Ігри та затримки» только два самых безобидных пункта: описание
+# группы советует включать их по одному и проверять в своей игре.
+[[build]]
+id = "gaming"
+icon = "🎮"
+name = { uk = "Ігрова", en = "Gaming" }
+description = { uk = "Рекомендована + ігрові програми, планування GPU й пріоритет для ігор. Xbox і Game Bar лишаються. Ефект залежить від гри — перевір у своїй.", en = "Recommended + gaming programs, GPU scheduling and game priority. Xbox and Game Bar stay. The effect depends on the game, so check yours." }
+base = "recommended"
+add = ["perf-hags", "game-priority", "game-mmcss"]
+# Рекомендованное отключает Game Bar и запись игр — игроку они нужны.
+remove = ["perf-gamedvr"]
+apps = "gamer"
+
+[[build]]
+id = "clean"
+icon = "⬜"
+name = { uk = "Чиста", en = "Clean" }
+description = { uk = "Нічого не позначено: збираєш сам з нуля.", en = "Nothing is selected: you build it yourself from scratch." }
+base = "none"

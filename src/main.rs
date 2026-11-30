@@ -26,6 +26,23 @@ fn options(renderer: eframe::Renderer) -> eframe::NativeOptions {
                 width: 128,
                 height: 128,
             })),
+        wgpu_options: wgpu_options(),
+        ..Default::default()
+    }
+}
+
+/// wgpu только через DirectX 12. По умолчанию wgpu берёт первый подходящий
+/// бэкенд, а это Vulkan: в окне на Windows он отдаёт кадры неровно (на RTX
+/// при 170 Гц каждый третий кадр опаздывал, прокрутка дёргалась), а DX12 идёт
+/// ровно в такт монитору. Без драйвера видеокарты DX12 работает через WARP.
+/// Переменная WGPU_BACKEND по-прежнему переопределяет выбор.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    let mut setup = WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends =
+        eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+    WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(setup),
         ..Default::default()
     }
 }

@@ -100,6 +100,44 @@ impl WinForgeApp {
         });
 
         ui.add_space(22.0);
+        widgets::section_title(ui, l.tr("Готові збірки для нової Windows", "Ready builds for a new Windows"));
+        ui.label(
+            RichText::new(l.tr(
+                "Один клік позначає пункти в усіх розділах — далі можна змінити будь-що вручну.",
+                "One click selects items in every section; you can change anything by hand afterwards.",
+            ))
+            .size(12.5)
+            .color(MUTED),
+        );
+        ui.add_space(6.0);
+        let active = self.active_build().map(str::to_owned);
+        let cards: Vec<(String, String, String, String)> = self
+            .cat
+            .builds
+            .build
+            .iter()
+            .map(|b| (b.id.clone(), b.icon.clone(), b.name.get(l).to_owned(), b.description.get(l).to_owned()))
+            .collect();
+        let mut picked: Option<String> = None;
+        if !cards.is_empty() {
+            ui.columns(cards.len(), |cols| {
+                for (col, (id, icon, name, desc)) in cols.iter_mut().zip(&cards) {
+                    let selected = active.as_deref() == Some(id.as_str());
+                    let cta = if selected { l.tr("Вибрано", "Selected") } else { l.tr("Обрати", "Choose") };
+                    if widgets::choice_card(col, icon, name, desc, cta, selected, 170.0).clicked() {
+                        picked = Some(id.clone());
+                    }
+                }
+            });
+        }
+        if let Some(id) = picked {
+            if self.request_build(&id) {
+                let msg = format!("{}: {}", l.tr("Обрано збірку", "Build selected"), self.build_name(&id));
+                self.notify(ui.ctx(), msg);
+            }
+        }
+
+        ui.add_space(22.0);
         widgets::section_title(ui, l.tr("Поточний профіль", "Current profile"));
         ui.add_space(4.0);
         let stats = [

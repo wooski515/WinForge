@@ -322,12 +322,46 @@ fn map_setup(path: &str) -> Option<String> {
     })
 }
 
+/// Команда PowerShell для значения реестра по ключу `key` (HKLM\…, HKU\…, HKCU\…).
+/// Текст с `"` или с `\` в конце пишем самим PowerShell: reg.exe получает такие
+/// аргументы из PowerShell 5.1 искажёнными (JSON без кавычек, «Invalid syntax»
+/// для "C:\Program Files\x.exe", проглоченный /f). Остальное — обычный reg.exe.
+fn ps_reg_cmd(key: &str, a: &Action) -> Option<String> {
+    let text = match (&a.sz, &a.expand) {
+        (Some(s), _) => Some((s, "String")),
+        (None, Some(s)) => Some((s, "ExpandString")),
+        _ => None,
+    };
+    if let Some((data, kind)) = text.filter(|(d, _)| !a.delete && (d.contains('"') || d.ends_with('\\'))) {
+        let (root, rest) = key.split_once('\\').unwrap_or((key, ""));
+        let long = match root.to_ascii_uppercase().as_str() {
+            "HKLM" => "HKEY_LOCAL_MACHINE",
+            "HKCU" => "HKEY_CURRENT_USER",
+            "HKCR" => "HKEY_CLASSES_ROOT",
+            "HKU" => "HKEY_USERS",
+            _ => return None,
+        };
+        let path = ps_quote(&format!("Registry::{long}\\{rest}"));
+        let name = match a.name.as_deref() {
+            Some("") | None => "(default)",
+            Some(n) => n,
+        };
+        return Some(format!(
+            "if (-not (Test-Path -LiteralPath {path})) {{ New-Item -Path {path} -Force | Out-Null }}; \
+             New-ItemProperty -LiteralPath {path} -Name {} -Value {} -PropertyType {kind} -Force | Out-Null",
+            ps_quote(name),
+            ps_quote(data)
+        ));
+    }
+    reg_cmd(key, a, ps_quote)
+}
+
 /// Строка specialize.ps1 для реестра или службы (None, если действие не для него).
 pub fn setup_reg_line(a: &Action) -> Option<String> {
     match a.kind() {
         ActionKind::Reg => {
             let key = map_setup(a.reg.as_deref()?)?;
-            reg_cmd(&key, a, ps_quote)
+            ps_reg_cmd(&key, a)
         }
         ActionKind::Service => {
             let svc = a.service.as_deref()?;
@@ -2043,6 +2077,62 @@ mod tests {
         assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
         let got: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
         assert_eq!(got, ["PCT 40", "PCT 40", "PCT 99", "PCT 99"]);
+    }
+
+    /// Значения с кавычками и обратными слэшами (JSON для ConfigureStartPins, пути
+    /// в кавычках) доходят до реестра целыми из строк specialize.ps1 в PowerShell 5.1.
+    /// Пишет во временный ключ HKCU и удаляет его. Запуск: cargo test -- --ignored
+    #[test]
+    #[ignore = "запускает powershell.exe и reg.exe"]
+    fn quotes_in_reg_data_survive_powershell() {
+        let values = [
+            r#"{"applyOnce": true, "pinnedList": [{}]}"#,
+            r#"{"a":"b"}"#,
+            r#"C:\dir\ "x" it's"#,
+            r"plain\path\",
+            r#""C:\Program Files\App\app.exe""#,
+            r#"x="a b""#,
+            r"C:\Program Files\",
+            r#""%1" %*"#,
+            "simple value",
+        ];
+        let key = format!(r"HKCU\Software\WinForgeTest{}", std::process::id());
+        let mut script = String::from("$ErrorActionPreference = 'Stop'\r\n");
+        for (i, v) in values.iter().enumerate() {
+            let a = Action {
+                reg: Some(key.clone()),
+                name: Some(format!("v{i}")),
+                sz: Some((*v).into()),
+                ..Default::default()
+            };
+            script.push_str(&ps_reg_cmd(&key, &a).unwrap());
+            script.push_str("\r\n");
+        }
+        // Без кавычек и слэша в конце — по-прежнему обычный reg.exe.
+        assert!(script.contains("reg add") && script.matches("New-ItemProperty").count() == values.len() - 1);
+        script.push_str(&format!(
+            "$k = Get-ItemProperty -LiteralPath {}\r\n",
+            ps_quote(&format!("Registry::{}", key.replace("HKCU", "HKEY_CURRENT_USER")))
+        ));
+        for i in 0..values.len() {
+            script.push_str(&format!("'<' + $k.v{i} + '>'\r\n"));
+        }
+        script.push_str(&format!("reg delete {} /f | Out-Null\r\n", ps_quote(&key)));
+        let path = std::env::temp_dir().join(format!("wf-quotes-{}.ps1", std::process::id()));
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(script.as_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+        let got: Vec<&str> = text.lines().map(str::trim).filter(|l| l.starts_with('<')).collect();
+        let want: Vec<String> = values.iter().map(|v| format!("<{v}>")).collect();
+        assert_eq!(got, want);
     }
 
     fn ps_parse_errors(name: &str, script: &str) -> String {

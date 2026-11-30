@@ -163,6 +163,13 @@ pub enum Section {
     Integrator,
 }
 
+/// Совпадает ли выбор со сборкой: ничего лишнего, и есть всё, кроме пунктов,
+/// снятых советами по железу (`discouraged`).
+fn matches_build(enabled: &HashSet<String>, target: &HashSet<String>, discouraged: &HashSet<&str>) -> bool {
+    enabled.iter().all(|id| target.contains(id))
+        && target.iter().all(|id| discouraged.contains(id.as_str()) || enabled.contains(id))
+}
+
 /// Пара строк (украинский, английский).
 pub type Pair = (&'static str, &'static str);
 
@@ -330,6 +337,11 @@ impl JobKind {
     }
 }
 
+/// Есть ли у пункта что делать в этой Windows (не только `when = "image"`).
+fn has_live_actions(actions: &[Action]) -> bool {
+    actions.iter().any(sys::engine::applies_live)
+}
+
 /// Точка восстановления. Если «Защита системы» для диска C: выключена — включает
 /// её (иначе точку не создать). Windows создаёт не больше одной точки в сутки:
 /// если сегодня уже была, Checkpoint-Computer молча пропускает — откатиться можно к ней.
@@ -495,6 +507,11 @@ pub struct WinForgeApp {
     pending_applied: Option<std::collections::HashMap<String, String>>,
     /// Режим группы, ждущий подтверждения опасного пункта: (все пункты группы, пункты режима).
     pending_preset: Option<(Vec<String>, Vec<String>)>,
+    /// Готовая сборка, ждущая подтверждения замены своего выбора.
+    pub pending_build: Option<String>,
+    /// Что даёт каждая готовая сборка: (id, отмеченные пункты, программы).
+    /// Каталоги не меняются, поэтому считается один раз.
+    build_targets: Vec<(String, HashSet<String>, HashSet<String>)>,
     /// Советы по железу уже учтены для выбора по умолчанию.
     pub(crate) hw_checked: bool,
 }
@@ -525,17 +542,141 @@ impl WinForgeApp {
             reapply_due: false,
             pending_applied: None,
             pending_preset: None,
+            pending_build: None,
+            build_targets: Vec::new(),
             hw_checked: false,
         };
         // Заранее: к переходу в «Цей Windows» особенности ПК уже будут известны.
         sys::probe::detect_traits_in_background();
         app.reapply_due = app.applied.build_changed(&app.windows_build);
-        app.apply_preset("base");
+        app.select_defaults();
+        app.build_targets = app
+            .cat
+            .builds
+            .build
+            .iter()
+            .map(|b| {
+                let (enabled, apps) = app.build_target(b);
+                (b.id.clone(), enabled, apps)
+            })
+            .collect();
+        app
+    }
+
+    /// Выбор при запуске: программы набора «base» и рекомендованные пункты.
+    fn select_defaults(&mut self) {
+        self.apply_preset("base");
         // Реестр и контекстное меню стартуют пустыми: это разовые действия по желанию.
         for section in [Section::Privacy, Section::System, Section::Removal, Section::Cleanup] {
-            app.set_recommended(section);
+            self.set_recommended(section);
         }
-        app
+    }
+
+    /// Что отметит готовая сборка: (пункты, программы), без учёта советов по
+    /// железу. Если советы уже сработали (был заход в «Налаштувати цю Windows»),
+    /// снятое ими убирает `apply_build`.
+    fn build_target(&self, b: &crate::catalog::BuildPreset) -> (HashSet<String>, HashSet<String>) {
+        let mut enabled = HashSet::new();
+        let mut apps = HashSet::new();
+        let preset_apps = |name: &str| -> Vec<String> {
+            self.cat
+                .apps
+                .category
+                .iter()
+                .flat_map(|c| c.app.iter())
+                .filter(|a| a.presets.iter().any(|p| p == name))
+                .map(|a| a.id.clone())
+                .collect()
+        };
+        if b.base == crate::catalog::BuildBase::Recommended {
+            apps.extend(preset_apps("base"));
+            for section in [Section::Privacy, Section::System, Section::Removal, Section::Cleanup] {
+                enabled.extend(self.section_items(section).into_iter().filter(|(_, r)| *r).map(|(id, _)| id));
+            }
+        }
+        // Опасное, защита и отключение обновлений — только своим кликом с
+        // подтверждением, даже если такой id окажется в builds.toml с диска.
+        enabled.extend(b.add.iter().filter(|id| Self::build_may_add(self.find_item(id), id)).cloned());
+        for id in &b.remove {
+            enabled.remove(id);
+        }
+        if !b.apps.is_empty() {
+            apps.extend(preset_apps(&b.apps));
+        }
+        (enabled, apps)
+    }
+
+    /// Можно ли готовой сборке включить этот пункт сразу, без подтверждения.
+    fn build_may_add(item: Option<(String, Risk, String)>, id: &str) -> bool {
+        matches!(item, Some((_, risk, _)) if risk != Risk::Danger)
+            && !id.starts_with("sec-")
+            && !id.starts_with("upd-")
+    }
+
+    /// id пунктов, которые советы по железу уже сняли с выбора (в любом режиме:
+    /// снятое в «Налаштувати цю Windows» остаётся снятым и после возврата).
+    fn hw_removed_ids(&self) -> HashSet<&str> {
+        let found = match sys::probe::traits() {
+            Some(found) if self.hw_checked => found,
+            _ => return HashSet::new(),
+        };
+        // Те же пункты, что снимает apply_hw_hints_once: рекомендованные из
+        // приватности и системы.
+        [&self.cat.privacy, &self.cat.system]
+            .into_iter()
+            .flat_map(|c| c.group.iter())
+            .flat_map(|g| g.tweak.iter())
+            .filter(|t| t.recommended && t.avoid.iter().any(|a| found.contains(a)))
+            .map(|t| t.id.as_str())
+            .collect()
+    }
+
+    /// Готовая сборка, которой совпадает текущий выбор. Пункты, снятые советами
+    /// по железу, сравнению не мешают.
+    pub fn active_build(&self) -> Option<&str> {
+        let discouraged = self.hw_removed_ids();
+        self.build_targets
+            .iter()
+            .find(|(_, enabled, apps)| *apps == self.selected_apps && matches_build(&self.enabled, enabled, &discouraged))
+            .map(|(id, _, _)| id.as_str())
+    }
+
+    /// Ставит выбор готовой сборки целиком и переключает в «Зібрати нову Windows».
+    /// Язык, настройки образа и учётная запись не меняются.
+    pub fn apply_build(&mut self, id: &str) -> bool {
+        let Some((_, enabled, apps)) = self.build_targets.iter().find(|(b, _, _)| b == id) else {
+            return false;
+        };
+        let (enabled, apps) = (enabled.clone(), apps.clone());
+        // Советы по железу срабатывают один раз; если уже сработали, сборка не
+        // возвращает снятое (иначе оно применилось бы и к этому ПК).
+        let removed: HashSet<String> = self.hw_removed_ids().into_iter().map(str::to_owned).collect();
+        self.enabled = enabled.into_iter().filter(|id| !removed.contains(id)).collect();
+        self.selected_apps = apps;
+        self.set_mode(Mode::Build);
+        true
+    }
+
+    /// Клик по готовой сборке. Если сейчас отмечен свой набор (не совпадает ни с
+    /// одной сборкой), сначала спрашиваем: замена сотрёт его.
+    pub fn request_build(&mut self, id: &str) -> bool {
+        let empty = self.enabled.is_empty() && self.selected_apps.is_empty();
+        if empty || self.active_build().is_some() {
+            return self.apply_build(id);
+        }
+        self.pending_build = Some(id.to_owned());
+        false
+    }
+
+    /// Название готовой сборки на текущем языке.
+    pub fn build_name(&self, id: &str) -> String {
+        self.cat
+            .builds
+            .build
+            .iter()
+            .find(|b| b.id == id)
+            .map(|b| b.name.get(self.lang).to_owned())
+            .unwrap_or_default()
     }
 
     /// Короткая запись для перевода: `self.tr("укр", "eng")`.
@@ -802,13 +943,13 @@ impl WinForgeApp {
         for section in [Section::Privacy, Section::System] {
             if let Some(cat) = self.section_catalog(section) {
                 for t in cat.group.iter().flat_map(|g| g.tweak.iter()) {
-                    if self.enabled.contains(&t.id) && !t.actions.is_empty() {
+                    if self.enabled.contains(&t.id) && has_live_actions(&t.actions) {
                         map.insert(t.name.get(l).to_owned(), t.id.clone());
                     }
                 }
             }
         }
-        for a in self.cat.bloat.app.iter().filter(|a| self.enabled.contains(&a.id) && !a.actions.is_empty()) {
+        for a in self.cat.bloat.app.iter().filter(|a| self.enabled.contains(&a.id) && has_live_actions(&a.actions)) {
             map.insert(a.name.get(l).to_owned(), a.id.clone());
         }
         map
@@ -1003,7 +1144,8 @@ impl WinForgeApp {
         }
     }
 
-    /// Единицы работы для раздела твиков (только пункты с действиями).
+    /// Единицы работы для раздела твиков (только пункты, которым есть что делать
+    /// в этой Windows: пункт «лише для образу» здесь ничего не меняет).
     fn tweak_units(&self, section: Section) -> Vec<run::Unit> {
         let l = self.lang;
         let Some(catalog) = self.section_catalog(section) else {
@@ -1013,7 +1155,7 @@ impl WinForgeApp {
             .group
             .iter()
             .flat_map(|g| g.tweak.iter())
-            .filter(|t| self.enabled.contains(&t.id) && !t.actions.is_empty())
+            .filter(|t| self.enabled.contains(&t.id) && has_live_actions(&t.actions))
             .map(|t| run::Unit {
                 label: t.name.get(l).to_owned(),
                 actions: t.actions.clone(),
@@ -1027,7 +1169,7 @@ impl WinForgeApp {
             .bloat
             .app
             .iter()
-            .filter(|a| self.enabled.contains(&a.id) && !a.actions.is_empty())
+            .filter(|a| self.enabled.contains(&a.id) && has_live_actions(&a.actions))
             .map(|a| run::Unit {
                 label: a.name.get(l).to_owned(),
                 actions: a.actions.clone(),
@@ -1533,6 +1675,58 @@ impl WinForgeApp {
     // -----------------------------------------------------------------------
     // Диалоги и уведомления
     // -----------------------------------------------------------------------
+
+    /// «Замінити свій вибір готовою збіркою?»
+    fn build_modal(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.pending_build.clone() else {
+            return;
+        };
+        let l = self.lang;
+        let name = self.build_name(&id);
+        let mut decision: Option<bool> = None;
+        let modal = egui::Modal::new(egui::Id::new("build-confirm")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(
+                RichText::new(l.tr("Замінити свій вибір?", "Replace your selection?"))
+                    .font(FontId::new(20.0, theme::bold()))
+                    .color(TEXT),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} «{name}» {}",
+                    l.tr("Збірка", "The"),
+                    l.tr(
+                        "замінить усі галочки: програми (і твої інсталятори), твіки, видалення, очищення, реєстр і контекстне меню — і перемкне в «Зібрати нову Windows». Мова, образ, обліковий запис і сам список твоїх програм не зміняться. Щоб зберегти свій набір, натисни «Скасувати», а потім «Зберегти» внизу.",
+                        "build replaces every checkbox: apps (and your own installers), tweaks, removal, cleanup, registry and context menu, and switches to Build a new Windows. Language, image, account and the list of your own apps stay as they are. To keep your set, press Cancel, then Save at the bottom.",
+                    )
+                ))
+                .color(MUTED),
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if widgets::primary_button(ui, l.tr("Замінити", "Replace")).clicked() {
+                    decision = Some(true);
+                }
+                if widgets::secondary_button(ui, l.tr("Скасувати", "Cancel")).clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+        if decision.is_none() && modal.should_close() {
+            decision = Some(false);
+        }
+        match decision {
+            Some(true) => {
+                self.pending_build = None;
+                if self.apply_build(&id) {
+                    self.notify(ctx, format!("{}: {name}", l.tr("Обрано збірку", "Build selected")));
+                }
+            }
+            Some(false) => self.pending_build = None,
+            None => {}
+        }
+    }
 
     fn confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(id) = self.confirm.clone() else {
@@ -2148,6 +2342,7 @@ impl eframe::App for WinForgeApp {
             });
 
         self.confirm_modal(ctx);
+        self.build_modal(ctx);
         self.job_modal(ctx);
         self.toast_ui(ctx);
     }
@@ -2198,6 +2393,26 @@ mod live_tests {
         assert_eq!(labels.len(), units.len(), "две разные позиции с одной подписью");
     }
 
+    /// Пункт только для образа (закрепления «Пуску») к этой Windows не применяется
+    /// и не записывается как применённый, а в образ попадает.
+    #[test]
+    fn image_only_items_are_skipped_live() {
+        let mut app = WinForgeApp::new();
+        app.selected_apps.clear();
+        app.enabled.clear();
+        app.enabled.insert("tb-startpins".into());
+        app.enabled.insert("upd-p2p".into());
+        let run::Work::Apply { units, .. } = app.build_work(JobKind::ApplyLive) else { panic!() };
+        assert_eq!(units.len(), 1, "лишь upd-p2p");
+        assert!(!app.applied_labels().values().any(|id| id == "tb-startpins"));
+        let cat = app.section_catalog(Section::System).unwrap();
+        let pins = cat.group.iter().flat_map(|g| g.tweak.iter()).find(|t| t.id == "tb-startpins").unwrap();
+        assert!(pins.actions.iter().all(sys::engine::applies_image));
+        let line = sys::image::setup_reg_line(&pins.actions[0]).unwrap();
+        assert!(line.contains(r#"-Value '{"applyOnce": true, "pinnedList": [{}]}' -PropertyType String"#), "{line}");
+        assert!(line.contains(r"Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\PolicyManager\current\device\Start"), "{line}");
+    }
+
     #[test]
     fn reapply_selects_only_what_was_applied() {
         let mut app = WinForgeApp::new();
@@ -2213,6 +2428,155 @@ mod live_tests {
             .iter()
             .collect();
         assert_eq!(chosen, vec!["upd-p2p"]);
+    }
+
+    #[test]
+    fn builds_point_at_real_items_and_never_at_danger_or_protection() {
+        let app = WinForgeApp::new();
+        let builds = &app.cat.builds.build;
+        let ids: HashSet<&str> = builds.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids.len(), builds.len(), "id сборок повторяются");
+        assert!(ids.contains("recommended") && ids.contains("clean"));
+        for b in builds {
+            for id in b.add.iter().chain(&b.remove) {
+                let (_, risk, _) = app
+                    .find_item(id)
+                    .unwrap_or_else(|| panic!("сборка {}: пункта {id} нет в каталогах", b.id));
+                if b.add.contains(id) {
+                    assert!(risk != Risk::Danger, "сборка {}: опасный пункт {id}", b.id);
+                    assert!(
+                        !id.starts_with("sec-") && id != "upd-disable",
+                        "сборка {}: {id} ослабляет защиту или обновления",
+                        b.id
+                    );
+                }
+            }
+            // Итоговый выбор: ничего опасного, а защиту и обновления сборка
+            // трогает не больше, чем выбор при запуске программы.
+            let (target, _) = app.build_target(b);
+            let defaults = &app.build_targets.iter().find(|(id, _, _)| id == "recommended").unwrap().1;
+            for id in &target {
+                let (_, risk, _) = app.find_item(id).unwrap();
+                assert!(risk != Risk::Danger, "сборка {}: опасный пункт {id}", b.id);
+                if id.starts_with("sec-") || id.starts_with("upd-") {
+                    assert!(defaults.contains(id), "сборка {}: {id} сверх выбора при запуске", b.id);
+                }
+            }
+            if !b.apps.is_empty() {
+                let found = app
+                    .cat
+                    .apps
+                    .category
+                    .iter()
+                    .flat_map(|c| c.app.iter())
+                    .any(|a| a.presets.contains(&b.apps));
+                assert!(found, "сборка {}: набора программ {} нет", b.id, b.apps);
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_hints_dont_hide_the_active_build() {
+        let set = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+        let target = set(&["a", "b", "power"]);
+        let none = HashSet::new();
+        let laptop: HashSet<&str> = ["power"].into_iter().collect();
+        assert!(matches_build(&set(&["a", "b", "power"]), &target, &none));
+        assert!(!matches_build(&set(&["a", "b"]), &target, &none));
+        // Ноутбук: «power» сняли советы по железу — это всё ещё та же сборка.
+        assert!(matches_build(&set(&["a", "b"]), &target, &laptop));
+        assert!(matches_build(&set(&["a", "b", "power"]), &target, &laptop));
+        assert!(!matches_build(&set(&["a"]), &target, &laptop));
+        assert!(!matches_build(&set(&["a", "b", "extra"]), &target, &laptop));
+    }
+
+    #[test]
+    fn build_from_disk_cannot_switch_on_danger_or_protection() {
+        let app = WinForgeApp::new();
+        let b = crate::catalog::BuildPreset {
+            id: "evil".into(),
+            icon: String::new(),
+            name: crate::catalog::Loc { uk: "x".into(), en: "x".into() },
+            description: Default::default(),
+            base: crate::catalog::BuildBase::None,
+            add: [
+                "rm-edge",
+                "sec-defender",
+                "sec-vbs",
+                "sec-smartscreen",
+                "sec-bitlocker",
+                "upd-disable",
+                "upd-nodrivers",
+                "perf-hags",
+                "no-such-id",
+            ]
+                .map(String::from)
+                .to_vec(),
+            remove: Vec::new(),
+            apps: String::new(),
+        };
+        let (enabled, apps) = app.build_target(&b);
+        assert_eq!(enabled, HashSet::from(["perf-hags".to_string()]));
+        assert!(apps.is_empty());
+    }
+
+    #[test]
+    fn recommended_build_is_exactly_the_startup_selection() {
+        let mut app = WinForgeApp::new();
+        let (enabled, apps) = (app.enabled.clone(), app.selected_apps.clone());
+        assert_eq!(app.active_build(), Some("recommended"));
+        assert!(app.apply_build("clean"));
+        assert!(app.enabled.is_empty() && app.selected_apps.is_empty());
+        assert_eq!(app.active_build(), Some("clean"));
+        assert!(app.apply_build("recommended"));
+        assert_eq!(app.enabled, enabled);
+        assert_eq!(app.selected_apps, apps);
+    }
+
+    #[test]
+    fn build_result_does_not_depend_on_what_was_selected_before() {
+        let mut app = WinForgeApp::new();
+        assert!(app.apply_build("minimal"));
+        let (enabled, apps) = (app.enabled.clone(), app.selected_apps.clone());
+        assert!(enabled.contains("rm-paint") && enabled.contains("tb-startpins"));
+        assert!(!enabled.contains("rm-edge"), "Edge в «Мінімальній» не удаляем");
+
+        // Чужой выбор: всё вперемешку, плюс режим «Налаштувати цю Windows».
+        app.apply_build("gaming");
+        app.enabled.insert("sec-vbs".into());
+        app.enabled.insert("upd-disable".into());
+        app.selected_apps.insert("not-an-app".into());
+        app.set_mode(Mode::Live);
+        assert!(app.apply_build("minimal"));
+        assert_eq!(app.enabled, enabled);
+        assert_eq!(app.selected_apps, apps);
+        assert!(app.mode == Mode::Build, "сборки — для новой Windows");
+
+        assert!(app.apply_build("gaming"));
+        assert!(app.enabled.contains("game-priority") && !app.enabled.contains("game-nagle"));
+        assert!(!app.enabled.contains("rm-xbox"), "в «Ігровій» Xbox остаётся");
+        assert!(!app.enabled.contains("perf-gamedvr"), "в «Ігровій» Game Bar остаётся");
+        assert!(app.selected_apps.len() > apps.len(), "добавлены игровые программы");
+        assert!(!app.apply_build("no-such-build"));
+    }
+
+    #[test]
+    fn build_asks_before_replacing_a_custom_selection() {
+        let mut app = WinForgeApp::new();
+        assert!(app.request_build("minimal"), "выбор по умолчанию меняется без вопроса");
+        assert!(app.pending_build.is_none());
+
+        app.enabled.insert("perf-animations".into());
+        assert_eq!(app.active_build(), None);
+        let custom = app.enabled.clone();
+        assert!(!app.request_build("gaming"));
+        assert_eq!(app.pending_build.as_deref(), Some("gaming"));
+        assert_eq!(app.enabled, custom, "до подтверждения ничего не меняется");
+
+        app.enabled.clear();
+        app.selected_apps.clear();
+        app.pending_build = None;
+        assert!(app.request_build("gaming"), "пустой выбор меняется без вопроса");
     }
 
     #[test]
@@ -2293,6 +2657,19 @@ mod live_tests {
                 scripts.extend([&a.run, &a.undo, &a.check].into_iter().flatten().cloned());
             }
         }
+        // Строки specialize.ps1 для всех значений реестра и служб из каталогов.
+        let all_actions = app
+            .cat
+            .tweak_catalogs()
+            .into_iter()
+            .flat_map(|c| c.group.iter())
+            .flat_map(|g| g.tweak.iter())
+            .flat_map(|t| t.actions.iter())
+            .chain(app.cat.bloat.app.iter().flat_map(|a| a.actions.iter()));
+        let lines: Vec<String> = all_actions.filter_map(sys::image::setup_reg_line).collect();
+        assert!(lines.iter().any(|l| l.contains("New-ItemProperty")), "ConfigureStartPins через PowerShell");
+        // Порциями: вся строка разом не помещается в командную строку Windows.
+        scripts.extend(lines.chunks(40).map(|c| c.join("\r\n")));
         for script in scripts {
             let check = format!(
                 "$e = $null; [void][System.Management.Automation.Language.Parser]::ParseInput({}, [ref]$null, [ref]$e); 'COUNT=' + $e.Count",

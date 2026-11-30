@@ -64,6 +64,17 @@ actions = [
 ]
 
 [[app]]
+id = "rm-onedrive-block"
+name = { uk = "Заборонити OneDrive (політика)", en = "Block OneDrive (policy)" }
+package = { uk = "Політика «Заборонити OneDrive для зберігання файлів»", en = "Policy 'Prevent the usage of OneDrive for file storage'" }
+risk = "moderate"
+group = "ms"
+warning = { uk = "OneDrive не працюватиме, навіть якщо встановити його вручну, доки цей пункт не відкотити. Хмарні файли в Провіднику стануть недоступні.", en = "OneDrive won't work even if you install it by hand, until you undo this item. Cloud files in File Explorer become unavailable." }
+actions = [
+  { reg = 'HKLM\SOFTWARE\Policies\Microsoft\Windows\OneDrive', name = "DisableFileSyncNGSC", dword = 1 },
+]
+
+[[app]]
 id = "rm-copilot"
 name = "Copilot"
 package = "Microsoft.Copilot"
@@ -118,6 +129,9 @@ recommended = true
 actions = [
   { appx = "MSTeams" },
   { appx = "MicrosoftTeams" },
+  # Политика из tiny11: запрет установки Teams (для старого установщика; новый Teams
+  # из Store она может и не остановить).
+  { reg = 'HKLM\SOFTWARE\Policies\Microsoft\Teams', name = "DisableInstallation", dword = 1 },
 ]
 
 [[app]]
@@ -134,12 +148,13 @@ actions = [
 [[app]]
 id = "rm-officehub"
 name = "Microsoft 365 (Office)"
-package = "Microsoft.MicrosoftOfficeHub"
+package = "Microsoft.MicrosoftOfficeHub, Microsoft.OfficePushNotificationUtility"
 risk = "safe"
 group = "ms"
 recommended = true
 actions = [
   { appx = "Microsoft.MicrosoftOfficeHub" },
+  { appx = "Microsoft.OfficePushNotificationUtility" },
 ]
 
 [[app]]
@@ -759,6 +774,27 @@ group = "oem"
 warning = { uk = "Разом із рекламою зникнуть фірмові гарячі клавіші, керування вентиляторами й батареєю та оновлення BIOS від виробника.", en = "Along with the ads you lose the maker hotkeys, fan and battery controls, and BIOS updates." }
 actions = [
   { appx = '*SAMSUNGELECTRONICS*' },
+]
+
+[[app]]
+id = "rm-oem-dolby"
+name = "Dolby Access"
+package = "DolbyLaboratories.DolbyAccess"
+risk = "moderate"
+group = "oem"
+warning = { uk = "Зникнуть налаштування звуку Dolby Atmos (еквалайзер, профілі). Сам декодер Dolby лишається — звук у фільмах і іграх працюватиме.", en = "The Dolby Atmos sound settings (equalizer, profiles) go away. The Dolby decoder itself stays, so sound in movies and games keeps working." }
+actions = [
+  { appx = 'DolbyLaboratories.DolbyAccess' },
+]
+
+[[app]]
+id = "rm-oem-intel"
+name = "Intel Management and Security Status"
+package = "AppUp.IntelManagementandSecurityStatus"
+risk = "safe"
+group = "oem"
+actions = [
+  { appx = 'AppUp.IntelManagementandSecurityStatus' },
 ]
 
 [[app]]

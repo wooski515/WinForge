@@ -419,6 +419,19 @@ pub struct GridItem<'a> {
 
 /// Большая кликабельная карточка-действие на главной.
 pub fn action_card(ui: &mut Ui, icon: &str, title: &str, description: &str, cta: &str) -> Response {
+    choice_card(ui, icon, title, description, cta, false, 200.0)
+}
+
+/// Карточка-выбор: как `action_card`, но может быть отмечена (готовые сборки).
+pub fn choice_card(
+    ui: &mut Ui,
+    icon: &str,
+    title: &str,
+    description: &str,
+    cta: &str,
+    selected: bool,
+    min_height: f32,
+) -> Response {
     let width = ui.available_width();
     let pad = 18.0;
     let desc_g = ui.painter().layout(
@@ -427,17 +440,24 @@ pub fn action_card(ui: &mut Ui, icon: &str, title: &str, description: &str, cta:
         MUTED,
         width - pad * 2.0,
     );
-    let height = (pad + 40.0 + 12.0 + 26.0 + desc_g.size().y + 16.0 + 20.0 + pad).max(200.0);
+    let height = (pad + 40.0 + 12.0 + 26.0 + desc_g.size().y + 16.0 + 20.0 + pad).max(min_height);
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
 
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let painter = ui.painter();
+        let border = if selected {
+            Stroke::new(2.0_f32, ACCENT)
+        } else if hovered {
+            Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7))
+        } else {
+            Stroke::new(1.0_f32, BORDER)
+        };
         painter.rect(
             rect,
             12.0,
-            if hovered { CARD_HOVER } else { CARD },
-            Stroke::new(1.0_f32, if hovered { ACCENT.gamma_multiply(0.7) } else { BORDER }),
+            if hovered || selected { CARD_HOVER } else { CARD },
+            border,
             StrokeKind::Inside,
         );
         let x = rect.left() + pad;
@@ -455,9 +475,9 @@ pub fn action_card(ui: &mut Ui, icon: &str, title: &str, description: &str, cta:
         painter.text(
             pos2(x, rect.bottom() - pad),
             Align2::LEFT_BOTTOM,
-            format!("{cta}  →"),
+            if selected { format!("✔  {cta}") } else { format!("{cta}  →") },
             FontId::proportional(14.5),
-            ACCENT,
+            if selected { SAFE } else { ACCENT },
         );
     }
 

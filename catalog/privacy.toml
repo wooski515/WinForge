@@ -382,6 +382,7 @@ actions = [
   { reg = 'HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name = "PreInstalledAppsEnabled", dword = 0 },
   { reg = 'HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name = "PreInstalledAppsEverEnabled", dword = 0 },
   { reg = 'HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name = "OemPreInstalledAppsEnabled", dword = 0 },
+  { reg = 'HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name = "FeatureManagementEnabled", dword = 0 },
 ]
 
 [[group.tweak]]

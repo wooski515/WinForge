@@ -487,6 +487,21 @@ actions = [
   { reg = 'HKLM\SOFTWARE\Microsoft\PolicyManager\current\device\Education', name = "IsEducationEnvironment", dword = 1 },
 ]
 
+[[group.tweak]]
+id = "tb-startpins"
+name = { uk = "«Пуск» лише з базовими закріпленнями (лише для образу)", en = "Start with only basic pins (image only)" }
+description = { uk = "У «Пуску» нової системи закріплені лише Edge, «Параметри» й Провідник замість десятка програм — закріпиш свої. У режимі «Налаштувати цю Windows» нічого не робить: твої закріплення не чіпаємо", en = "Start in the new system has only Edge, Settings and File Explorer pinned instead of a dozen apps, so you pin your own. In 'Tune this Windows' mode it does nothing: your pins stay untouched" }
+risk = "moderate"
+warning = { uk = "Лише для Windows 11 24H2 з оновленням KB5062660 і новіших. На старіших образах Windows скидатиме твої закріплення при кожному вході.", en = "Only for Windows 11 24H2 with update KB5062660 and newer. On older images Windows will reset your pins at every sign-in." }
+# applyOnce: без него (как в tiny11) Windows заново применяет пустой список при каждом
+# входе и стирает закрепления пользователя.
+# Проверено в VM (26300): с политикой закреплены только Edge, «Параметры» и Проводник
+# (в чистой установке — 12+ программ, Проводника среди них нет); закрепление
+# пользователя переживает перезагрузку.
+actions = [
+  { reg = 'HKLM\SOFTWARE\Microsoft\PolicyManager\current\device\Start', name = "ConfigureStartPins", sz = '{"applyOnce": true, "pinnedList": [{}]}', when = "image" },
+]
+
 [[group]]
 name = { uk = "Оновлення Windows", en = "Windows Update" }
 description = { uk = "Контроль над тим, коли й що оновлюється. Готові режими — кнопками нижче.", en = "Control what gets updated and when. Ready-made modes are the buttons below." }
@@ -715,6 +730,16 @@ description = { uk = "Деякі виробники через BIOS тихо с�
 risk = "safe"
 actions = [
   { reg = 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager', name = "DisableWpbtExecution", dword = 1 },
+]
+
+[[group.tweak]]
+id = "adv-unsupported-upgrade"
+name = { uk = "Дозволити оновлення Windows 11 на непідтримуваному ПК", en = "Allow Windows 11 upgrades on an unsupported PC" }
+description = { uk = "Для оновлення поверх старої системи через setup.exe, коли ПК не проходить перевірку процесора чи TPM", en = "For upgrading over the old system with setup.exe when the PC fails the CPU or TPM check" }
+risk = "moderate"
+warning = { uk = "Ключ від Microsoft (MoSetup). Потрібен щонайменше TPM 1.2, а новіші збірки Windows можуть його ігнорувати. Microsoft не обіцяє оновлень безпеки для таких ПК.", en = "A Microsoft key (MoSetup). TPM 1.2 is still the minimum, and newer Windows builds may ignore it. Microsoft doesn't promise security updates for such PCs." }
+actions = [
+  { reg = 'HKLM\SYSTEM\Setup\MoSetup', name = "AllowUpgradesWithUnsupportedTPMOrCPU", dword = 1 },
 ]
 
 [[group]]
