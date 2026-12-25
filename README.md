@@ -211,3 +211,7 @@ WinForge сам розпізнає тип (MSI, Inno Setup, NSIS, WiX…) і п�
 <p align="center">
   Для розробників — <a href="docs/DEVELOPMENT.md">як усе влаштовано всередині</a>
 </p>
+
+<p align="center">
+  Ліцензія — <a href="LICENSE">MIT</a>
+</p>

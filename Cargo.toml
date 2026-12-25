@@ -3,6 +3,7 @@ name = "winforge"
 version = "0.1.0"
 edition = "2021"
 description = "Конструктор своей сборки Windows и оптимизатор системы"
+license = "MIT"
 
 [dependencies]
 # wgpu (DirectX 12) — основной рендер: работает даже без драйвера видеокарты
