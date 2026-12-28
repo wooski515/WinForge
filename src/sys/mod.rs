@@ -15,6 +15,22 @@ pub mod reg;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Строка в одинарных кавычках PowerShell (буквальная, без подстановок).
+/// PowerShell считает кавычкой и типографские апострофы (‘ ’ ‚ ‛): папка «Комп’ютер»
+/// обрывала бы строку. Каждый из них тоже удваивается.
+pub fn ps_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        out.push(c);
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Права администратора
 // ---------------------------------------------------------------------------
@@ -225,16 +241,33 @@ impl Journal {
         fmt_unix(self.created)
     }
 
-    /// Сохраняет журнал в папку бэкапов. Возвращает путь к файлу.
+    /// Сохраняет журнал в папку бэкапов. Возвращает путь к файлу. Пишет во временный
+    /// файл и переименовывает: обрыв посреди записи не портит уже сохранённое.
     pub fn save(&self) -> std::io::Result<PathBuf> {
         let dir = backup_dir();
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("wf-{}.toml", self.created));
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        std::fs::write(&path, text)?;
+        let tmp = path.with_extension("tmp");
+        // sync_all: данные на диске раньше, чем новый файл заменит прежний, — иначе после
+        // отключения питания журнал мог бы оказаться пустым.
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &path)?;
         Ok(path)
     }
+}
+
+/// Можно ли писать журнал отката (папка создаётся, файл в ней — тоже).
+pub fn check_backup_dir() -> std::io::Result<()> {
+    let dir = backup_dir();
+    std::fs::create_dir_all(&dir)?;
+    let probe = dir.join(format!("write-test-{}.tmp", std::process::id()));
+    std::fs::write(&probe, b"ok")?;
+    std::fs::remove_file(&probe)
 }
 
 impl Journal {
@@ -287,7 +320,15 @@ pub fn mark_rolled_back(path: &std::path::Path) {
     let _ = std::fs::rename(path, path.with_extension("rolledback"));
 }
 
-/// Откатывает журнал (в обратном порядке). Возвращает (успешно, ошибки).
+/// Порядок отката: обратный, но загрузка компонентов из Windows Update — в самом конце.
+/// От остальных записей она не зависит, а ждать её можно долго: если WinForge закроют,
+/// всё остальное уже будет возвращено.
+fn undo_order(undos: &[engine::Undo]) -> Vec<&engine::Undo> {
+    let (slow, quick): (Vec<_>, Vec<_>) = undos.iter().rev().partition(|u| u.downloads());
+    quick.into_iter().chain(slow).collect()
+}
+
+/// Откатывает журнал (в порядке `undo_order`). Возвращает (успешно, ошибки).
 pub fn rollback(
     journal: &Journal,
     l: crate::i18n::Lang,
@@ -296,7 +337,7 @@ pub fn rollback(
     let mut ok = 0;
     let mut errors = Vec::new();
     let total = journal.undos.len();
-    for (i, undo) in journal.undos.iter().rev().enumerate() {
+    for (i, undo) in undo_order(&journal.undos).into_iter().enumerate() {
         on_step(i + 1, total, &undo.describe(l));
         match engine::revert(undo) {
             Ok(()) => ok += 1,
@@ -335,6 +376,20 @@ fn fmt_unix(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloads_are_undone_last() {
+        let run = |cmd: &str| engine::Undo::Run { cmd: cmd.into(), shell: "cmd".into() };
+        let undos = [run("a"), run("Add-WindowsCapability x"), run("b"), run("Add-WindowsCapability y"), run("c")];
+        let order: Vec<&str> = undo_order(&undos)
+            .into_iter()
+            .map(|u| match u {
+                engine::Undo::Run { cmd, .. } => cmd.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(order, ["c", "b", "a", "Add-WindowsCapability y", "Add-WindowsCapability x"]);
+    }
 
     #[test]
     fn date_format() {

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::sys::engine::os;
+use crate::sys::engine::{self, os};
 use crate::sys::probe::expand;
 
 /// Простое сопоставление с шаблоном из одного `*` (или без него).
@@ -108,9 +108,8 @@ fn delete_path(path: &Path) -> u64 {
 
 /// Выполняет очистку одного пункта. Возвращает освобождённые байты.
 pub fn clean(patterns: &[String], recycle: bool, stop_services: &[String]) -> u64 {
-    for svc in stop_services {
-        let _ = os::run("cmd", &format!("sc stop \"{svc}\""));
-    }
+    // Запустить потом нужно только те, что работали: выключенные пользователем не трогаем.
+    let stopped: Vec<&String> = stop_services.iter().filter(|svc| engine::stop_service(svc)).collect();
 
     let mut freed = 0;
     for pattern in patterns {
@@ -123,7 +122,7 @@ pub fn clean(patterns: &[String], recycle: bool, stop_services: &[String]) -> u6
         let _ = os::run("powershell", "Clear-RecycleBin -Force -ErrorAction SilentlyContinue");
     }
 
-    for svc in stop_services {
+    for svc in stopped {
         let _ = os::run("cmd", &format!("sc start \"{svc}\""));
     }
     freed

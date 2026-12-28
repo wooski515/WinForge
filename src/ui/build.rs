@@ -74,6 +74,8 @@ impl WinForgeApp {
                 .map(|d| {
                     let gb = d.size_gb();
                     match (l, gb < MIN_USB_GB) {
+                        (Lang::Uk, false) if d.external => format!("⚠ зовнішній HDD/SSD · {gb:.1} ГБ · диск {}", d.number),
+                        (Lang::En, false) if d.external => format!("⚠ external HDD/SSD · {gb:.1} GB · disk {}", d.number),
                         (Lang::Uk, false) => format!("{gb:.1} ГБ · диск {}", d.number),
                         (Lang::En, false) => format!("{gb:.1} GB · disk {}", d.number),
                         (Lang::Uk, true) => format!("{gb:.1} ГБ — замало, потрібно від 8 ГБ"),
@@ -159,9 +161,7 @@ impl WinForgeApp {
                 Lang::En => format!("User \"{user}\", {account}"),
             },
         ];
-        if img.skip_oobe {
-            lines.push(l.tr("Пропуск екранів початкового налаштування", "Skip first-run setup screens").into());
-        }
+        lines.push(l.tr("Пропуск екранів початкового налаштування", "Skip first-run setup screens").into());
         if img.bypass_tpm {
             lines.push(l.tr("Обхід перевірки TPM / Secure Boot / ОЗП", "Bypass TPM / Secure Boot / RAM checks").into());
         }

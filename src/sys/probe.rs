@@ -76,9 +76,17 @@ pub fn read_path(system: bool) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// Записывает PATH (как REG_EXPAND_SZ) и оповещает систему.
+/// Записывает PATH (как REG_EXPAND_SZ) и оповещает систему. Прежнее значение
+/// остаётся в папке данных (path-user.bak / path-system.bak).
 pub fn write_path(system: bool, entries: &[String]) -> Result<(), String> {
     let (root, sub) = path_target(system);
+    if let Some(old) = reg::read_raw(root, sub, "Path") {
+        let dir = crate::sys::data_dir();
+        let name = if system { "path-system.bak" } else { "path-user.bak" };
+        std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(dir.join(name), decode_utf16(&old.bytes)))
+            .map_err(|e| e.to_string())?;
+    }
     let joined = entries.join(";");
     reg::write(root, sub, "Path", &ValueData::Expand(joined)).map_err(|e| e.to_string())?;
     broadcast_env();
@@ -161,6 +169,8 @@ pub struct UsbDisk {
     pub serial: String,
     /// Буквы томов на флешке ("E:").
     pub letters: String,
+    /// Внешний жёсткий диск или SSD, а не флешка: на нём обычно лежат нужные файлы.
+    pub external: bool,
 }
 
 impl UsbDisk {
@@ -168,6 +178,66 @@ impl UsbDisk {
     pub fn size_gb(&self) -> f64 {
         self.size as f64 / 1_073_741_824.0
     }
+
+    /// Лежит ли путь на этом диске (по букве тома).
+    pub fn holds(&self, path: &str) -> bool {
+        let drive: String = path.trim().chars().take(2).collect();
+        drive.ends_with(':') && self.letters.split_whitespace().any(|l| l.eq_ignore_ascii_case(&drive))
+    }
+}
+
+/// Подключён ли том с этой буквой («E:») по USB. Права админа не нужны.
+#[cfg(windows)]
+pub fn is_usb_volume(letter: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, BusTypeUsb, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR,
+        STORAGE_PROPERTY_QUERY,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    let path: Vec<u16> = format!(r"\\.\{letter}").encode_utf16().chain(std::iter::once(0)).collect();
+    // Доступ 0: только сведения об устройстве, без чтения данных.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut query: STORAGE_PROPERTY_QUERY = unsafe { std::mem::zeroed() };
+    query.PropertyId = StorageDeviceProperty;
+    query.QueryType = PropertyStandardQuery;
+    let mut info: STORAGE_DEVICE_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    let mut got = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            (&mut info as *mut STORAGE_DEVICE_DESCRIPTOR).cast(),
+            std::mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() as u32,
+            &mut got,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { CloseHandle(handle) };
+    ok != 0 && info.BusType == BusTypeUsb
+}
+
+#[cfg(not(windows))]
+pub fn is_usb_volume(_letter: &str) -> bool {
+    false
 }
 
 /// Только диски на шине USB, не системные и не загрузочные. Права админа не нужны.
@@ -175,9 +245,10 @@ pub fn usb_disks() -> Vec<UsbDisk> {
     let out = os::run(
         "powershell",
         "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         $ext = @(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | Where-Object { $_.MediaType -like 'External*' } | ForEach-Object { [int]$_.Index }); \
          Get-Disk | Where-Object { $_.BusType -eq 'USB' -and -not $_.IsBoot -and -not $_.IsSystem } | ForEach-Object { \
            $l = ($_ | Get-Partition -ErrorAction SilentlyContinue | Where-Object DriveLetter | ForEach-Object { \"$($_.DriveLetter):\" }) -join ' '; \
-           \"USB|$($_.Number)|$($_.Size)|$(\"$($_.SerialNumber)\".Trim())|$l|$($_.FriendlyName)\" }",
+           \"USB|$($_.Number)|$($_.Size)|$(\"$($_.SerialNumber)\".Trim())|$l|$($ext -contains [int]$_.Number)|$($_.FriendlyName)\" }",
     )
     .unwrap_or_default();
     parse_usb_disks(&out)
@@ -187,12 +258,13 @@ fn parse_usb_disks(out: &str) -> Vec<UsbDisk> {
     out.lines()
         .filter_map(|l| l.trim().strip_prefix("USB|"))
         .filter_map(|l| {
-            let mut p = l.splitn(5, '|');
+            let mut p = l.splitn(6, '|');
             Some(UsbDisk {
                 number: p.next()?.trim().parse().ok()?,
                 size: p.next()?.trim().parse().ok()?,
                 serial: p.next()?.trim().to_string(),
                 letters: p.next()?.trim().to_string(),
+                external: p.next()?.trim() == "True",
                 name: p.next()?.trim().to_string(),
             })
         })
@@ -242,7 +314,7 @@ fn wim_xml_names(xml: &str) -> Vec<String> {
 
 /// Монтирует ISO, читает список редакций и отмонтирует обратно.
 pub fn iso_editions(iso: &str) -> Result<Vec<String>, String> {
-    let quoted = format!("'{}'", iso.replace('\'', "''"));
+    let quoted = crate::sys::ps_quote(iso);
     let out = os::run(
         "powershell",
         &format!(
@@ -447,7 +519,7 @@ mod tests {
 
     #[test]
     fn usb_list_parsing() {
-        let out = "USB|3|31914983424|AA12BB|E:|SanDisk Ultra\r\nnoise\r\nUSB|4|8004304896||F: G:|Kingston | DT\r\n";
+        let out = "USB|3|31914983424|AA12BB|E:|False|SanDisk Ultra\r\nnoise\r\nUSB|4|8004304896||F: G:|True|Kingston | DT\r\n";
         let list = parse_usb_disks(out);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].number, 3);
@@ -455,6 +527,9 @@ mod tests {
         assert_eq!(list[0].letters, "E:");
         assert_eq!(list[1].name, "Kingston | DT", "имя может содержать '|'");
         assert!(list[1].serial.is_empty());
+        assert!(!list[0].external && list[1].external);
+        assert!(list[1].holds(r"g:\iso\win.iso") && !list[1].holds(r"D:\win.iso"));
+        assert!(!list[1].holds("https://example.com/a.exe") && !list[1].holds(""));
     }
 
     #[test]

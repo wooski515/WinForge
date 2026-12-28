@@ -275,6 +275,7 @@ pub fn item_tooltip(
     name: &str,
     description: &str,
     details: &[String],
+    manual_only: bool,
     warning: Option<&str>,
     recommended: bool,
 ) {
@@ -290,7 +291,12 @@ pub fn item_tooltip(
     if !details.is_empty() {
         ui.add_space(4.0);
         let l = i18n::current(ui.ctx());
-        ui.label(RichText::new(l.tr("Що зміниться:", "What changes:")).size(12.5).color(MUTED));
+        let heading = if manual_only {
+            l.tr("WinForge цього не змінює. Вручну це:", "WinForge does not change this. By hand it is:")
+        } else {
+            l.tr("Що зміниться:", "What changes:")
+        };
+        ui.label(RichText::new(heading).size(12.5).color(if manual_only { MODERATE } else { MUTED }));
         for d in details {
             ui.label(RichText::new(format!("• {d}")).monospace().size(12.0).color(TEXT));
         }

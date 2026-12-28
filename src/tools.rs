@@ -314,6 +314,34 @@ pub fn normalize_path(path: &str) -> String {
     path.trim().trim_end_matches(['\\', '/']).to_lowercase()
 }
 
+/// PATH для записи: правки пользователя поверх того, что в реестре сейчас.
+/// `opened` — список, с которого начали править, `edited` — после правок,
+/// `current` — реестр в момент сохранения. Программа могла добавить или убрать
+/// свою папку, пока вкладка была открыта: такие изменения не затираем.
+pub fn merge_path(opened: &[String], edited: &[String], current: &[String]) -> Vec<String> {
+    let set = |list: &[String]| -> HashSet<String> { list.iter().map(|p| normalize_path(p)).collect() };
+    let (was, now, mine) = (set(opened), set(current), set(edited));
+    let mut out: Vec<String> = edited
+        .iter()
+        .filter(|p| {
+            let key = normalize_path(p);
+            // Была при открытии, а теперь её нет — убрал кто-то другой.
+            !was.contains(&key) || now.contains(&key)
+        })
+        .cloned()
+        .collect();
+    out.extend(
+        current
+            .iter()
+            .filter(|p| {
+                let key = normalize_path(p);
+                !was.contains(&key) && !mine.contains(&key)
+            })
+            .cloned(),
+    );
+    out
+}
+
 /// Для каждой записи: повторяет ли она одну из предыдущих.
 pub fn duplicate_flags(entries: &[PathEntry]) -> Vec<bool> {
     let mut seen = HashSet::new();
@@ -456,6 +484,17 @@ pub fn hosts_add(text: &mut String, ip: &str, domain: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_edits_keep_outside_changes() {
+        let v = |s: &str| -> Vec<String> { s.split(';').filter(|p| !p.is_empty()).map(str::to_owned).collect() };
+        // Пользователь убрал B и добавил Mine; программа тем временем добавила New и убрала C.
+        assert_eq!(merge_path(&v(r"A;B;C"), &v(r"Mine;A;C"), &v(r"a\;B;New")), v("Mine;A;New"));
+        // Ничего снаружи не менялось — пишется ровно то, что на экране, вместе с порядком.
+        assert_eq!(merge_path(&v("A;B;C"), &v("C;A;B"), &v("A;B;C")), v("C;A;B"));
+        // Одну и ту же папку добавили оба — без повтора.
+        assert_eq!(merge_path(&v("A"), &v(r"A;D:\X"), &v(r"A;d:\x\")), v(r"A;D:\X"));
+    }
 
     fn entries(list: &[&str]) -> Vec<PathEntry> {
         list.iter()

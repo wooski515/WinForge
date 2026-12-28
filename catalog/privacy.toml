@@ -20,6 +20,9 @@
 #   when = "live" | "image" — необязательно: только для работающей системы или только для образа
 #                             (в образе run попадает в скрипт первого запуска).
 #   check = "..." — для run: проверка в той же оболочке; печатает True — уже применено.
+#   undo_script = "..." — для run: запускается до изменения и печатает команду отката с
+#     прежним состоянием; ничего не напечатала — берётся undo.
+#   Команды cmd без `exit`: в образе они идут подряд в first-logon.cmd, exit оборвал бы его.
 #
 # avoid = ["laptop" | "hdd" | "ssd"] — пункт не советуется на таком ПК (в режиме «Цей Windows»
 #                                      помечается и не включается кнопками «Рекомендовані»).
@@ -399,7 +402,7 @@ actions = [
 [[group.tweak]]
 id = "ad-widgets"
 name = { uk = "Вимкнути віджети та новини", en = "Disable widgets and news" }
-description = { uk = "Панель новин і погоди на панелі завдань", en = "The news and weather panel on the taskbar" }
+description = { uk = "Новини й погода на панелі завдань. Якщо Windows відмовить у доступі, видали «Віджети (повністю)». В образі працює завжди", en = "News and weather on the taskbar. If Windows denies access, remove “Widgets (completely)”. Always works in an image" }
 risk = "safe"
 recommended = true
 actions = [

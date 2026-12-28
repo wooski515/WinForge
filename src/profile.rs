@@ -42,7 +42,6 @@ pub struct ImageProfile {
     pub computer_name: String,
     pub local_account: bool,
     pub auto_login: bool,
-    pub skip_oobe: bool,
     pub bypass_tpm: bool,
     pub no_network: bool,
     pub cleanup: bool,
@@ -91,7 +90,6 @@ impl WinForgeApp {
                 computer_name: img.computer_name.clone(),
                 local_account: img.local_account,
                 auto_login: img.auto_login,
-                skip_oobe: img.skip_oobe,
                 bypass_tpm: img.bypass_tpm,
                 no_network: img.no_network,
                 cleanup: img.cleanup,
@@ -175,7 +173,6 @@ impl WinForgeApp {
         }
         img.local_account = i.local_account;
         img.auto_login = i.auto_login;
-        img.skip_oobe = i.skip_oobe;
         img.bypass_tpm = i.bypass_tpm;
         img.no_network = i.no_network;
         img.cleanup = i.cleanup;
@@ -308,7 +305,7 @@ mod tests {
     /// Профиль от старой версии (без новых полей) открывается.
     #[test]
     fn old_profile_still_loads() {
-        let old = "version = 1\nlang = \"uk\"\napps = []\nenabled = []\n[image]\nedition = \"Windows 11 Pro\"\nusername = \"User\"\n";
+        let old = "version = 1\nlang = \"uk\"\napps = []\nenabled = []\n[image]\nedition = \"Windows 11 Pro\"\nusername = \"User\"\nskip_oobe = false\n";
         let p: Profile = toml::from_str(old).expect("старый профиль");
         let mut app = WinForgeApp::new();
         app.apply_profile(p);

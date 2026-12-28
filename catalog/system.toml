@@ -14,7 +14,7 @@ risk = "safe"
 recommended = true
 avoid = ["laptop"]
 actions = [
-  { run = '$b = "e9a42b02-d5df-448d-aa00-03f14749eb61"; $re = "(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"; $n = [regex]::Match(((powercfg /query $b) -join " "), "\(([^)]+)\)").Groups[1].Value; $g = powercfg /list | Where-Object { $_ -match $b -or ($n -and $_.Contains("($n)")) } | ForEach-Object { [regex]::Match($_, $re).Value } | Select-Object -First 1; if (-not $g) { $g = [regex]::Match(((powercfg /duplicatescheme $b) -join " "), $re).Value }; if (-not $g) { throw "Ultimate Performance plan is not available on this PC" }; powercfg /setactive $g', undo = "powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e", shell = "powershell", check = '$b = "e9a42b02-d5df-448d-aa00-03f14749eb61"; $a = (powercfg /getactivescheme) -join " "; $n = [regex]::Match(((powercfg /query $b) -join " "), "\(([^)]+)\)").Groups[1].Value; [bool]($a.Contains($b) -or ($n -and $a.Contains("($n)")))' },
+  { run = '$b = "e9a42b02-d5df-448d-aa00-03f14749eb61"; $re = "(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"; $n = [regex]::Match(((powercfg /query $b) -join " "), "\(([^)]+)\)").Groups[1].Value; $g = powercfg /list | Where-Object { $_ -match $b -or ($n -and $_.Contains("($n)")) } | ForEach-Object { [regex]::Match($_, $re).Value } | Select-Object -First 1; if (-not $g) { $g = [regex]::Match(((powercfg /duplicatescheme $b) -join " "), $re).Value }; if (-not $g) { throw "Ultimate Performance plan is not available on this PC" }; powercfg /setactive $g', undo = "powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e", undo_script = '$g = [regex]::Match(((powercfg /getactivescheme) -join " "), "(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}").Value; if ($g) { "powercfg /setactive $g" }', shell = "powershell", check = '$b = "e9a42b02-d5df-448d-aa00-03f14749eb61"; $a = (powercfg /getactivescheme) -join " "; $n = [regex]::Match(((powercfg /query $b) -join " "), "\(([^)]+)\)").Groups[1].Value; [bool]($a.Contains($b) -or ($n -and $a.Contains("($n)")))' },
 ]
 
 [[group.tweak]]
@@ -102,8 +102,9 @@ description = { uk = "Звільняє місце (hiberfil.sys), але вим�
 risk = "moderate"
 avoid = ["laptop"]
 actions = [
+  # Команда — первой: она сама пишет HibernateEnabled, и check видит прежнее значение.
+  { run = "powercfg /hibernate off", undo = "powercfg /hibernate on", check = '(reg query "HKLM\SYSTEM\CurrentControlSet\Control\Power" /v HibernateEnabled 2>nul || reg query "HKLM\SYSTEM\CurrentControlSet\Control\Power" /v HibernateEnabledDefault 2>nul) | find "0x0" >nul && echo True', when = "live" },
   { reg = 'HKLM\SYSTEM\CurrentControlSet\Control\Power', name = "HibernateEnabled", dword = 0 },
-  { run = "powercfg /hibernate off", undo = "powercfg /hibernate on", when = "live" },
 ]
 
 [[group.tweak]]
@@ -274,7 +275,7 @@ name = { uk = "Вимкнути зарезервоване сховище", en =
 description = { uk = "Повертає ~7 ГБ, які Windows тримає під оновлення", en = "Gives back ~7 GB that Windows keeps for updates" }
 risk = "moderate"
 actions = [
-  { run = "DISM /Online /Set-ReservedStorageState /State:Disabled", undo = "DISM /Online /Set-ReservedStorageState /State:Enabled", when = "live" },
+  { run = "DISM /Online /Set-ReservedStorageState /State:Disabled", undo = "DISM /Online /Set-ReservedStorageState /State:Enabled", check = 'DISM /English /Online /Get-ReservedStorageState | find /i "storage is disabled" >nul && echo True', when = "live" },
   { reg = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\ReserveManager', name = "ShippedWithReserves", dword = 0, when = "image" },
 ]
 
@@ -367,7 +368,7 @@ description = { uk = "Значки програм біля годинника н
 risk = "safe"
 actions = [
   { reg = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer', name = "EnableAutoTray", dword = 0 },
-  { run = 'Get-ChildItem "HKCU:\Control Panel\NotifyIconSettings" -ErrorAction SilentlyContinue | ForEach-Object { Set-ItemProperty -LiteralPath $_.PSPath -Name IsPromoted -Value 1 -Type DWord }', undo = 'Get-ChildItem "HKCU:\Control Panel\NotifyIconSettings" -ErrorAction SilentlyContinue | ForEach-Object { Set-ItemProperty -LiteralPath $_.PSPath -Name IsPromoted -Value 0 -Type DWord }', shell = "powershell", when = "live" },
+  { run = 'Get-ChildItem "HKCU:\Control Panel\NotifyIconSettings" -ErrorAction SilentlyContinue | ForEach-Object { Set-ItemProperty -LiteralPath $_.PSPath -Name IsPromoted -Value 1 -Type DWord }', undo = 'Get-ChildItem "HKCU:\Control Panel\NotifyIconSettings" -ErrorAction SilentlyContinue | ForEach-Object { Set-ItemProperty -LiteralPath $_.PSPath -Name IsPromoted -Value 0 -Type DWord }', undo_script = '''$m = @(Get-ChildItem "HKCU:\Control Panel\NotifyIconSettings" -ErrorAction SilentlyContinue | Where-Object { $null -ne $_.GetValue("IsPromoted") } | ForEach-Object { "'" + $_.PSChildName + "'=" + [int]$_.GetValue("IsPromoted") }) -join ";"; '$p = @{' + $m + '}; Get-ChildItem "HKCU:\Control Panel\NotifyIconSettings" -ErrorAction SilentlyContinue | ForEach-Object { $v = $p[$_.PSChildName]; if ($null -ne $v) { Set-ItemProperty -LiteralPath $_.PSPath -Name IsPromoted -Value $v -Type DWord } else { Remove-ItemProperty -LiteralPath $_.PSPath -Name IsPromoted -ErrorAction SilentlyContinue } }' ''', shell = "powershell", when = "live" },
 ]
 
 [[group.tweak]]
@@ -637,8 +638,9 @@ description = { uk = "Інші пристрої не зможуть відкри
 risk = "danger"
 warning = { uk = "Спільні папки та принтери цього ПК стануть недоступні з інших пристроїв. Доступ із цього ПК до NAS і чужих папок працюватиме далі.", en = "This PC's shared folders and printers become unreachable from other devices. Access from this PC to NAS drives and other computers keeps working." }
 actions = [
+  # Команда — первой: она сама пишет SMB2, и check видит прежнее состояние.
+  { run = "Set-SmbServerConfiguration -EnableSMB2Protocol $false -Force", undo = "Set-SmbServerConfiguration -EnableSMB2Protocol $true -Force", shell = "powershell", check = "-not (Get-SmbServerConfiguration).EnableSMB2Protocol", when = "live" },
   { reg = 'HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters', name = "SMB2", dword = 0 },
-  { run = "Set-SmbServerConfiguration -EnableSMB2Protocol $false -Force", undo = "Set-SmbServerConfiguration -EnableSMB2Protocol $true -Force", shell = "powershell", when = "live" },
 ]
 
 [[group.tweak]]
@@ -687,8 +689,10 @@ name = { uk = "Вимкнути HPET", en = "Disable HPET" }
 description = { uk = "Іноді зменшує затримку в іграх, але на деяких ПК робить гірше", en = "Sometimes lowers latency in games, but makes things worse on some PCs" }
 risk = "moderate"
 actions = [
-  { run = "bcdedit /deletevalue useplatformclock >nul 2>&1 || exit /b 0" },
-  { run = "bcdedit /set disabledynamictick yes", undo = "bcdedit /deletevalue disabledynamictick" },
+  # `ver` вместо exit: команды cmd попадают в first-logon.cmd подряд, и exit оборвал бы его.
+  { run = "bcdedit /deletevalue useplatformclock >nul 2>&1 || ver >nul" },
+  # Значение уже было задано — при откате его не трогаем (`ver` ничего не меняет).
+  { run = "bcdedit /set disabledynamictick yes", undo = "bcdedit /deletevalue disabledynamictick", undo_script = 'bcdedit /enum {current} | find /i "disabledynamictick" >nul && echo ver' },
 ]
 
 [[group.tweak]]

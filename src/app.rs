@@ -212,7 +212,8 @@ pub const TIMEZONE_IDS: &[&str] = &[
     "FLE Standard Time",
     "Central European Standard Time",
     "GMT Standard Time",
-    "Central Asia Standard Time",
+    // Астана с 2024 года — UTC+5; «Central Asia Standard Time» — это UTC+6 (Бишкек).
+    "Qyzylorda Standard Time",
     "UTC",
 ];
 
@@ -232,7 +233,6 @@ pub struct ImageSettings {
     pub computer_name: String,
     pub local_account: bool,
     pub auto_login: bool,
-    pub skip_oobe: bool,
     pub bypass_tpm: bool,
     pub no_network: bool,
     pub cleanup: bool,
@@ -270,6 +270,17 @@ pub enum OutputKind {
     Iso,
 }
 
+impl ImageSettings {
+    /// Имена, которые попадут в файл ответов: (пользователь, компьютер).
+    /// Пустые поля заменяются именами по умолчанию.
+    pub fn names(&self) -> (&str, &str) {
+        (
+            if self.username.trim().is_empty() { "User" } else { self.username.trim() },
+            if self.computer_name.trim().is_empty() { "MY-PC" } else { self.computer_name.trim() },
+        )
+    }
+}
+
 impl Default for ImageSettings {
     fn default() -> Self {
         Self {
@@ -283,7 +294,6 @@ impl Default for ImageSettings {
             computer_name: "MY-PC".into(),
             local_account: true,
             auto_login: false,
-            skip_oobe: true,
             bypass_tpm: false,
             no_network: true,
             cleanup: true,
@@ -304,9 +314,11 @@ impl Default for ImageSettings {
 }
 
 /// Папка для сборки по умолчанию: на диске с наибольшим свободным местом,
-/// по возможности не на системном (там обычно тесно).
+/// по возможности не на системном (там обычно тесно). USB-диски не предлагаем:
+/// такой диск могут выбрать для записи, и он будет стёрт вместе с папкой.
 fn default_build_base() -> String {
-    let drives = crate::tools::list_drives();
+    let mut drives = crate::tools::list_drives();
+    drives.retain(|d| d.system || !sys::probe::is_usb_volume(&d.letter));
     let best = drives
         .iter()
         .filter(|d| !d.system)
@@ -337,6 +349,40 @@ impl JobKind {
     }
 }
 
+/// Один и тот же ли это файл (регистр букв и вид записи пути не важны).
+fn same_file(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.replace('/', r"\").eq_ignore_ascii_case(&b.replace('/', r"\")),
+    }
+}
+
+/// Объяснение, чем не подходит имя компьютера или пользователя.
+pub fn name_error_text(e: sys::image::NameError, computer: bool, l: Lang) -> String {
+    use sys::image::NameError as E;
+    match e {
+        E::TooLong if computer => l
+            .tr("до 15 латинських літер або до 7 українських", "up to 15 characters (Latin letters, digits, hyphen)")
+            .into(),
+        E::TooLong => l.tr("до 20 символів", "up to 20 characters").into(),
+        E::BadChar(' ') => l.tr("без пробілів", "no spaces").into(),
+        E::BadChar(c) => match (computer, l) {
+            (true, Lang::Uk) => format!("знак «{c}» не можна, лише літери, цифри й дефіс"),
+            (true, Lang::En) => format!("\"{c}\" is not allowed, only letters, digits and hyphens"),
+            (false, Lang::Uk) => format!("знак «{c}» не можна"),
+            (false, Lang::En) => format!("\"{c}\" is not allowed"),
+        },
+        E::OnlyDigits => l.tr("не може складатися лише з цифр", "cannot be only digits").into(),
+        E::EndsWithDot => l.tr("не може закінчуватися крапкою", "cannot end with a period").into(),
+        E::Reserved => l.tr("це ім'я зайняте самою Windows", "Windows already uses this name").into(),
+        E::SameAsComputer => l.tr("має відрізнятися від імені комп'ютера", "must differ from the computer name").into(),
+    }
+}
+
 /// Есть ли у пункта что делать в этой Windows (не только `when = "image"`).
 fn has_live_actions(actions: &[Action]) -> bool {
     actions.iter().any(sys::engine::applies_live)
@@ -358,7 +404,7 @@ const WINGET_OK_CODES: [i64; 4] = [0, -1978335189, -1978335135, -1978334967];
 /// программы (например, открытого Firefox) прерывается и выглядело бы как ошибка.
 pub fn winget_live_script(id: &str, dir: Option<&str>) -> String {
     let ok = WINGET_OK_CODES.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ");
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let quote = sys::ps_quote;
     let base = format!(
         "winget install --id {} -e --silent --no-upgrade --accept-package-agreements --accept-source-agreements --disable-interactivity",
         quote(id)
@@ -1228,19 +1274,15 @@ impl WinForgeApp {
             if !self.selected_apps.contains(&c.id) {
                 continue;
             }
-            let (cmd, shell) = match c.kind {
-                CustomKind::Winget => (winget_live_script(&c.value, None), "powershell"),
-                // .msi — через msiexec: сам по себе он не исполняемый файл.
-                CustomKind::Installer if c.value.trim().to_lowercase().ends_with(".msi") => {
-                    (format!("msiexec /i \"{}\" {}", c.value.trim(), c.args), "cmd")
-                }
-                CustomKind::Installer => (format!("\"{}\" {}", c.value.trim(), c.args), "cmd"),
+            let cmd = match c.kind {
+                CustomKind::Winget => winget_live_script(&c.value, None),
+                CustomKind::Installer => sys::image::live_installer_script(&c.value, &c.args),
             };
             units.push(run::Unit {
                 label: c.name.clone(),
                 actions: vec![Action {
                     run: Some(cmd),
-                    shell: Some(shell.into()),
+                    shell: Some("powershell".into()),
                     when: Some("live".into()),
                     ..Default::default()
                 }],
@@ -1267,11 +1309,86 @@ impl WinForgeApp {
         out
     }
 
+    /// Что мешает собрать образ: с этими настройками установка остановилась бы с
+    /// ошибкой или сборка стёрла бы нужные файлы. Пусто — можно готовить.
+    fn build_problems(&self) -> Vec<String> {
+        let l = self.lang;
+        let img = &self.image;
+        let mut out = Vec::new();
+        let (username, computer_name) = img.names();
+        if let Some(e) = sys::image::computer_name_error(computer_name) {
+            out.push(format!("{}: {}", l.tr("Ім'я комп'ютера", "Computer name"), name_error_text(e, true, l)));
+        }
+        if img.local_account {
+            if let Some(e) = sys::image::user_name_error(username, computer_name) {
+                out.push(format!("{}: {}", l.tr("Ім'я користувача", "User name"), name_error_text(e, false, l)));
+            }
+        }
+        let work = img.work_dir.trim();
+        if work.is_empty() {
+            out.push(l.tr("Вкажи робочу папку збірки", "Choose a build work folder").into());
+        } else if work.contains(['[', ']']) {
+            // Командлеты DISM могут принять скобки за маску, и сборка упала бы на полпути.
+            out.push(
+                l.tr(
+                    "Робоча папка збірки: вибери шлях без квадратних дужок [ ]",
+                    "Build work folder: pick a path without square brackets [ ]",
+                )
+                .into(),
+            );
+        }
+        match img.output {
+            OutputKind::Iso => {
+                if img.output_path.trim().is_empty() {
+                    out.push(l.tr("Вкажи, куди зберегти ISO", "Choose where to save the ISO").into());
+                } else if same_file(&img.output_path, &img.iso_path) {
+                    out.push(
+                        l.tr(
+                            "Готовий ISO збігається з вихідним образом — вибери іншу назву, інакше оригінал буде перезаписано",
+                            "The output ISO is the same file as the source image. Pick another name, or the original would be overwritten",
+                        )
+                        .into(),
+                    );
+                }
+            }
+            OutputKind::Usb => {
+                if let Some(usb) = &img.usb {
+                    let installers = self
+                        .install
+                        .custom
+                        .iter()
+                        .filter(|c| self.selected_apps.contains(&c.id) && c.kind == CustomKind::Installer)
+                        .map(|c| c.value.as_str());
+                    let lost: Vec<&str> = [work, img.iso_path.trim(), img.drivers_path.trim()]
+                        .into_iter()
+                        .chain(installers)
+                        .filter(|p| usb.holds(p))
+                        .collect();
+                    if !lost.is_empty() {
+                        out.push(format!(
+                            "{}: {}",
+                            l.tr(
+                                "На вибраній флешці лежать файли, потрібні для збірки, а її буде стерто. Перенеси їх на інший диск",
+                                "The selected USB drive holds files the build needs, and it will be erased. Move them to another drive",
+                            ),
+                            lost.join("; ")
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Генерирует файлы сборки образа в папке данных: autounattend.xml,
     /// first-logon.cmd, setup-apps.ps1 и build.ps1.
     fn generate_build(&self) -> BuildResult {
         let l = self.lang;
         let dir = sys::data_dir().join("build");
+        let problems = self.build_problems();
+        if !problems.is_empty() {
+            return BuildResult { ok: false, dir, lines: problems.iter().map(|p| format!("✖  {p}")).collect() };
+        }
         if let Err(e) = std::fs::create_dir_all(&dir) {
             return BuildResult {
                 ok: false,
@@ -1397,7 +1514,14 @@ impl WinForgeApp {
         );
         if !ssid.is_empty() || product_key.is_some() {
             // Установщик переписывает копии файла ответов в конце установки — чистим ещё раз.
-            logon_lines.push(sys::image::secrets_scrub_logon_line());
+            // Первой строкой: что бы ни случилось с твиками ниже, пароль и ключ не останутся.
+            logon_lines.insert(0, sys::image::secrets_scrub_logon_line());
+        }
+        if self.image.local_account && !self.image.password.is_empty() {
+            logon_lines.insert(0, sys::image::account_scrub_logon_line());
+            if self.image.auto_login {
+                logon_lines.insert(0, sys::image::autologon_off_line());
+            }
         }
         let first_logon = sys::image::first_logon_script(&logon_lines);
         let setup_apps = sys::image::setup_apps_script(&winget_ids, &custom, self.install.delete_installers);
@@ -1472,14 +1596,7 @@ impl WinForgeApp {
         let ui_lang = if img.language == 0 { "uk-UA" } else { "en-US" };
         let locales = KEYBOARD_LOCALES[img.keyboard.min(KEYBOARD_LOCALES.len() - 1)];
         let tz = TIMEZONE_IDS[img.timezone.min(TIMEZONE_IDS.len() - 1)];
-        let username = match img.username.trim() {
-            "" => "User",
-            name => name,
-        };
-        let computer_name = match img.computer_name.trim() {
-            "" => "MY-PC",
-            name => name,
-        };
+        let (username, computer_name) = img.names();
         sys::image::Unattend {
             ui_language: ui_lang.into(),
             input_locales: locales.into(),
@@ -1840,7 +1957,7 @@ impl WinForgeApp {
                     });
                     ui.add_space(10.0);
                     if !ok {
-                        ui.label(RichText::new(l.tr("Є помилки запису.", "Some files failed to write.")).color(DANGER));
+                        ui.label(RichText::new(l.tr("Збірку не підготовлено: виправ помилки вище.", "The build is not ready: fix the errors above.")).color(DANGER));
                         ui.add_space(4.0);
                     }
                     if !source_ok {
@@ -1867,6 +1984,16 @@ impl WinForgeApp {
                             ui.add_space(4.0);
                         }
                         (true, Some(u)) => {
+                            if u.external {
+                                ui.label(
+                                    RichText::new(l.tr(
+                                        "⚠ Це зовнішній жорсткий диск або SSD, а не флешка. Перевір, чи немає на ньому потрібних файлів.",
+                                        "⚠ This is an external hard drive or SSD, not a flash drive. Check that it holds nothing you need.",
+                                    ))
+                                    .size(12.5)
+                                    .color(DANGER),
+                                );
+                            }
                             let text = match l {
                                 Lang::Uk => format!(
                                     "⚠ Флешку «{}» ({:.1} ГБ) буде повністю стерто. Щоб підтвердити, введи YES:",
@@ -2291,6 +2418,7 @@ impl eframe::App for WinForgeApp {
         self.poll_tasks(ctx);
         self.record_applied();
         self.apply_hw_hints_once(ctx);
+        self.forget_path_when_left();
 
         self.sidebar(ctx);
         self.bottom_bar(ctx);
@@ -2391,6 +2519,56 @@ mod live_tests {
             assert!(labels.contains_key(&u.label), "шаг без пункта: {}", u.label);
         }
         assert_eq!(labels.len(), units.len(), "две разные позиции с одной подписью");
+    }
+
+    /// Сборка с плохими настройками не готовится и объясняет почему.
+    #[test]
+    fn build_is_blocked_by_dangerous_settings() {
+        let mut app = WinForgeApp::new();
+        app.image.output = OutputKind::Iso;
+        app.image.work_dir = r"D:\WinForge".into();
+        app.image.output_path = r"D:\out.iso".into();
+        app.image.iso_path = r"D:\Win.iso".into();
+        assert!(app.build_problems().is_empty(), "{:?}", app.build_problems());
+        app.image.output_path = r"d:/win.ISO".into();
+        app.image.computer_name = "My PC".into();
+        app.image.username = "a@b".into();
+        assert_eq!(app.build_problems().len(), 3);
+        assert!(!app.generate_build().ok);
+        // Без локальной записи имя пользователя никуда не идёт.
+        app.image.local_account = false;
+        assert_eq!(app.build_problems().len(), 2);
+        // Пустое поле — это имя по умолчанию, и оно тоже может совпасть.
+        app.image.local_account = true;
+        app.image.output_path = r"D:\out.iso".into();
+        app.image.username = " my-pc ".into();
+        app.image.computer_name = String::new();
+        assert_eq!(app.build_problems().len(), 1);
+        app.image.username = String::new();
+        assert!(app.build_problems().is_empty());
+        app.image.output = OutputKind::Usb;
+        app.image.usb = Some(sys::probe::UsbDisk { letters: "E: F:".into(), ..Default::default() });
+        assert!(app.build_problems().is_empty());
+        app.image.drivers_path = r"f:\Drivers".into();
+        let p = app.build_problems();
+        assert!(p.len() == 1 && p[0].contains(r"f:\Drivers") && !p[0].contains("Win.iso"), "{p:?}");
+    }
+
+    #[test]
+    fn default_build_folder_is_not_on_usb() {
+        let base = default_build_base();
+        assert!(!sys::probe::is_usb_volume(&base[..2]), "{base}");
+    }
+
+    /// Все часовые пояса из списка есть в этой Windows.
+    #[cfg(windows)]
+    #[test]
+    fn time_zones_exist() {
+        assert_eq!(TIMEZONES.len(), TIMEZONE_IDS.len());
+        for id in TIMEZONE_IDS {
+            let key = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\{id}");
+            assert!(sys::reg::key_exists(sys::reg::Root::Hklm, &key), "{id}");
+        }
     }
 
     /// Пункт только для образа (закрепления «Пуску») к этой Windows не применяется
@@ -2650,11 +2828,14 @@ mod live_tests {
             RESTORE_POINT_SCRIPT.to_string(),
             winget_live_script("A.B", Some(r"D:\Apps\X")),
             winget_upgrade_all_script(Lang::Uk),
+            sys::image::live_installer_script(r"D:\Комп’ютер [x]\it's.msi", "/qn NAME=\"a b\""),
+            sys::image::live_installer_script("https://example.com/a.exe?x=1", ""),
+            sys::engine::remove_appx_script(&["A.B".into(), "*Комп’ютер*".into()]),
         ];
         // Команды PowerShell из каталогов: run, undo и check.
         for t in app.cat.tweak_catalogs().into_iter().flat_map(|c| c.group.iter()).flat_map(|g| g.tweak.iter()) {
             for a in t.actions.iter().filter(|a| a.shell.as_deref() == Some("powershell")) {
-                scripts.extend([&a.run, &a.undo, &a.check].into_iter().flatten().cloned());
+                scripts.extend([&a.run, &a.undo, &a.undo_script, &a.check].into_iter().flatten().cloned());
             }
         }
         // Строки specialize.ps1 для всех значений реестра и служб из каталогов.
@@ -2673,7 +2854,7 @@ mod live_tests {
         for script in scripts {
             let check = format!(
                 "$e = $null; [void][System.Management.Automation.Language.Parser]::ParseInput({}, [ref]$null, [ref]$e); 'COUNT=' + $e.Count",
-                format!("'{}'", script.replace('\'', "''"))
+                sys::ps_quote(&script)
             );
             let out = crate::sys::engine::os::run("powershell", &check).unwrap();
             assert!(out.contains("COUNT=0"), "{script}\n{out}");

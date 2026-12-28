@@ -132,6 +132,15 @@ mod win {
         })
     }
 
+    /// Есть ли ключ; None — узнать не дали (нет доступа).
+    pub fn key_known(root: Root, subpath: &str) -> Option<bool> {
+        match hkey(root).open_subkey_with_flags(subpath, KEY_READ) {
+            Ok(_) => Some(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        }
+    }
+
     /// Существует ли ключ.
     pub fn key_exists(root: Root, subpath: &str) -> bool {
         hkey(root).open_subkey_with_flags(subpath, KEY_READ).is_ok()
@@ -198,6 +207,32 @@ mod win {
             Err(e) => Err(e),
         }
     }
+
+    /// Удаляет ключ, только если ни в нём, ни в его подключах нет значений.
+    /// Пустые подключи убирает, ключи со значениями (их записали позже — другой
+    /// твик, политика, программа) оставляет. Возвращает, удалён ли сам ключ.
+    pub fn delete_key_if_empty(root: Root, subpath: &str) -> io::Result<bool> {
+        // Пустой путь — это весь куст: его не трогаем ни при каких условиях.
+        if subpath.trim_matches('\\').is_empty() {
+            return Ok(false);
+        }
+        let key = match hkey(root).open_subkey_with_flags(subpath, KEY_READ) {
+            Ok(k) => k,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        let subkeys: Vec<String> = key.enum_keys().collect::<io::Result<_>>()?;
+        let mut empty = key.enum_values().next().is_none();
+        drop(key);
+        for name in subkeys {
+            empty &= delete_key_if_empty(root, &format!("{subpath}\\{name}"))?;
+        }
+        if empty {
+            // Не рекурсивно: если между проверкой и удалением что-то появилось — ошибка, а не потеря.
+            hkey(root).delete_subkey(subpath)?;
+        }
+        Ok(empty)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +251,12 @@ mod stub {
     }
     pub fn key_exists(_: Root, _: &str) -> bool {
         false
+    }
+    pub fn key_known(_: Root, _: &str) -> Option<bool> {
+        None
+    }
+    pub fn delete_key_if_empty(_: Root, _: &str) -> std::io::Result<bool> {
+        Ok(true)
     }
     pub fn write(_: Root, _: &str, _: &str, _: &ValueData) -> std::io::Result<()> {
         Ok(())
@@ -243,6 +284,29 @@ mod tests {
             Some((Root::Hkcu, r"Software\Y".into()))
         );
         assert!(split(r"BOGUS\x").is_none());
+    }
+
+    /// Работает только в своём временном ключе HKCU\Software\WinForge-test-<pid>.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "пишет во временный ключ HKCU"]
+    fn created_key_is_removed_only_when_empty() {
+        let base = format!(r"Software\WinForge-test-{}", std::process::id());
+        let deep = format!(r"{base}\A\B");
+        let other = format!(r"{base}\Other");
+        write(Root::Hkcu, &deep, "mine", &ValueData::Dword(1)).unwrap();
+        write(Root::Hkcu, &other, "later", &ValueData::Dword(7)).unwrap();
+        // Своё значение ещё на месте — ключ остаётся.
+        assert!(!delete_key_if_empty(Root::Hkcu, &base).unwrap());
+        delete_value(Root::Hkcu, &deep, "mine").unwrap();
+        // Чужое, записанное позже, переживает откат; пустая ветка убирается.
+        assert!(!delete_key_if_empty(Root::Hkcu, &base).unwrap());
+        assert!(!key_exists(Root::Hkcu, &deep));
+        assert_eq!(read_raw(Root::Hkcu, &other, "later").unwrap().bytes, vec![7, 0, 0, 0]);
+        delete_value(Root::Hkcu, &other, "later").unwrap();
+        assert!(delete_key_if_empty(Root::Hkcu, &base).unwrap());
+        assert_eq!(key_known(Root::Hkcu, &base), Some(false));
+        assert!(!delete_key_if_empty(Root::Hkcu, "").unwrap(), "корень не трогаем");
     }
 
     #[test]

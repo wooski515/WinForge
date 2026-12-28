@@ -138,6 +138,10 @@ pub struct Action {
     /// Команда для отката действия `run` (если откат возможен).
     #[serde(default)]
     pub undo: Option<String>,
+    /// Для `run`: команда в той же оболочке, которая запускается до изменения и печатает
+    /// команду отката с прежним состоянием. Ничего не напечатала — берётся `undo`.
+    #[serde(default)]
+    pub undo_script: Option<String>,
     /// Оболочка для `run`: cmd (по умолчанию) | powershell.
     #[serde(default)]
     pub shell: Option<String>,
@@ -352,6 +356,12 @@ pub struct Tweak {
 }
 
 impl Tweak {
+    /// WinForge сам этого не делает (отключение защиты Windows): пункт только
+    /// объясняет, что меняется, а сделать это может лишь пользователь.
+    pub fn manual_only(&self) -> bool {
+        self.actions.is_empty() && self.paths.is_empty() && !self.recycle
+    }
+
     /// Строки подробностей: заданные вручную или сгенерированные из действий/путей.
     fn generated_details(&self) -> Vec<String> {
         if !self.details.is_empty() {
@@ -716,6 +726,26 @@ mod tests {
     }
 
     /// У реестрового действия ровно один способ задать значение (или удаление).
+    /// Команды cmd идут в first-logon.cmd подряд: `exit` оборвал бы все следующие.
+    #[test]
+    fn cmd_commands_do_not_exit() {
+        let cat = Catalogs::load().0;
+        let actions = cat
+            .tweak_catalogs()
+            .into_iter()
+            .flat_map(|c| c.group.iter().flat_map(|g| g.tweak.iter()))
+            .flat_map(|t| t.actions.iter())
+            .chain(cat.bloat.app.iter().flat_map(|a| a.actions.iter()));
+        let mut seen = 0;
+        for a in actions.filter(|a| a.shell.as_deref() != Some("powershell")) {
+            let Some(cmd) = &a.run else { continue };
+            seen += 1;
+            let words = cmd.to_lowercase();
+            assert!(!words.split(|c: char| !c.is_alphanumeric()).any(|w| w == "exit"), "{cmd}");
+        }
+        assert!(seen > 5);
+    }
+
     #[test]
     fn reg_actions_have_one_value() {
         let c = embedded();

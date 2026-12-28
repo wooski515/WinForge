@@ -1,8 +1,8 @@
 use eframe::egui::{self, RichText, Ui};
 
-use crate::app::{localized, WinForgeApp, EDITIONS, KEYBOARDS, LANGUAGES, TIMEZONES};
+use crate::app::{localized, name_error_text, WinForgeApp, EDITIONS, KEYBOARDS, LANGUAGES, TIMEZONES};
 use crate::catalog::Risk;
-use crate::sys::probe;
+use crate::sys::{image, probe};
 use crate::theme::*;
 use crate::widgets;
 
@@ -150,6 +150,13 @@ impl WinForgeApp {
         widgets::card(ui, |ui| {
             widgets::section_title(ui, l.tr("2. Обліковий запис", "2. Account"));
             ui.add_space(4.0);
+            // Недопустимое имя остановило бы установку Windows — говорим об этом сразу.
+            let computer_error = image::computer_name_error(self.image.names().1);
+            let user_error = self
+                .image
+                .local_account
+                .then(|| image::user_name_error(self.image.names().0, self.image.names().1))
+                .flatten();
             egui::Grid::new("account_grid")
                 .num_columns(2)
                 .spacing([28.0, 10.0])
@@ -158,6 +165,11 @@ impl WinForgeApp {
                     ui.label(RichText::new(l.tr("Ім'я користувача", "User name")).color(MUTED));
                     ui.add(egui::TextEdit::singleline(&mut self.image.username).desired_width(340.0));
                     ui.end_row();
+                    if let Some(e) = user_error {
+                        ui.label("");
+                        ui.label(RichText::new(format!("⚠ {}", name_error_text(e, false, l))).size(12.5).color(DANGER));
+                        ui.end_row();
+                    }
 
                     ui.label(RichText::new(l.tr("Пароль", "Password")).color(MUTED));
                     ui.add(
@@ -171,6 +183,11 @@ impl WinForgeApp {
                     ui.label(RichText::new(l.tr("Ім'я комп'ютера", "Computer name")).color(MUTED));
                     ui.add(egui::TextEdit::singleline(&mut self.image.computer_name).desired_width(340.0));
                     ui.end_row();
+                    if let Some(e) = computer_error {
+                        ui.label("");
+                        ui.label(RichText::new(format!("⚠ {}", name_error_text(e, true, l))).size(12.5).color(DANGER));
+                        ui.end_row();
+                    }
                 });
             ui.add_space(8.0);
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -191,10 +208,10 @@ impl WinForgeApp {
             }
             if widgets::setting_row(
                 ui,
-                l.tr("Автоматичний вхід", "Automatic sign-in"),
+                l.tr("Автоматичний перший вхід", "Automatic first sign-in"),
                 l.tr(
-                    "Не питати пароль під час увімкнення комп'ютера",
-                    "Don't ask for a password when the PC starts",
+                    "Після встановлення Windows один раз увійде сама. Далі питатиме пароль, якщо він заданий",
+                    "Windows signs in by itself once after setup. Later it asks for the password if you set one",
                 ),
                 self.image.auto_login,
                 None,
@@ -212,24 +229,6 @@ impl WinForgeApp {
             widgets::section_title(ui, l.tr("3. Встановлення", "3. Installation"));
             ui.add_space(4.0);
             ui.spacing_mut().item_spacing.y = 0.0;
-            if widgets::setting_row(
-                ui,
-                l.tr(
-                    "Пропустити екрани початкового налаштування (OOBE)",
-                    "Skip the first-run setup screens (OOBE)",
-                ),
-                l.tr(
-                    "Регіон, розкладка й конфіденційність візьмуться з профілю",
-                    "Region, keyboard and privacy come from the profile",
-                ),
-                self.image.skip_oobe,
-                Some(Risk::Safe),
-                true,
-            )
-            .clicked()
-            {
-                self.image.skip_oobe ^= true;
-            }
             if widgets::setting_row(
                 ui,
                 l.tr(

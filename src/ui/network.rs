@@ -339,15 +339,21 @@ impl WinForgeApp {
             } else {
                 let doh = DNS_PROVIDERS[self.tools.dns_choice].doh;
                 let doh = (self.tools.dns_doh && !doh.is_empty()).then_some(doh);
-                self.spawn_task(move || match probe::set_dns(&servers, doh) {
-                    Ok(()) => match l {
-                        Lang::Uk => format!("DNS змінено: {name}"),
-                        Lang::En => format!("DNS changed: {name}"),
-                    },
-                    Err(e) => format!("{}: {e}", l.tr("Не вдалося змінити DNS", "Could not change DNS")),
-                });
-                // Обновить «Зараз» после применения.
+                // «Зараз» обновляет сама задача — после смены DNS, а не одновременно с ней.
+                let (tx, rx) = std::sync::mpsc::channel();
                 self.tools.dns_current = None;
+                self.tools.dns_rx = Some(rx);
+                self.spawn_task(move || {
+                    let result = probe::set_dns(&servers, doh);
+                    let _ = tx.send(probe::current_dns());
+                    match result {
+                        Ok(()) => match l {
+                            Lang::Uk => format!("DNS змінено: {name}"),
+                            Lang::En => format!("DNS changed: {name}"),
+                        },
+                        Err(e) => format!("{}: {e}", l.tr("Не вдалося змінити DNS", "Could not change DNS")),
+                    }
+                });
             }
         }
         if flush {

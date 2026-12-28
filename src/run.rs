@@ -122,6 +122,13 @@ fn set(progress: &Arc<Mutex<Progress>>, i: usize, outcome: Outcome) {
     }
 }
 
+/// Помечает шаги начиная с `from` как не выполненные.
+fn skip_from(progress: &Arc<Mutex<Progress>>, from: usize, total: usize, l: Lang) {
+    for j in from..total {
+        set(progress, j, Outcome::Warn(l.tr("не застосовано", "not applied").into()));
+    }
+}
+
 fn finish(progress: &Arc<Mutex<Progress>>, summary: String) {
     if let Ok(mut p) = progress.lock() {
         p.finished = true;
@@ -140,6 +147,20 @@ fn run_apply(progress: &Arc<Mutex<Progress>>, preview: bool, label: String, unit
     let mut journal = sys::Journal::new(label);
     let mut changed = 0usize;
     let mut failed = 0usize;
+
+    // Нет места для журнала — нет и отката: лучше ничего не менять.
+    let undoable = |a: &Action| a.run.is_none() || a.undo.is_some();
+    if !preview && units.iter().flat_map(|u| &u.actions).any(undoable) {
+        if let Err(e) = sys::check_backup_dir() {
+            skip_from(progress, 0, units.len(), l);
+            finish(progress, match l {
+                Lang::Uk => format!("Нічого не змінено: не вдалося записати журнал відкату в {} ({e})", sys::backup_dir().display()),
+                Lang::En => format!("Nothing was changed: could not write the undo journal to {} ({e})", sys::backup_dir().display()),
+            });
+            return;
+        }
+    }
+    let mut saved: Option<std::path::PathBuf> = None;
 
     for (i, unit) in units.iter().enumerate() {
         set(progress, i, Outcome::Active);
@@ -191,9 +212,30 @@ fn run_apply(progress: &Arc<Mutex<Progress>>, preview: bool, label: String, unit
                 if !engine::applies_live(a) || a.appx.is_some() {
                     continue;
                 }
-                match engine::apply(a) {
-                    Ok(mut undos) => journal.undos.append(&mut undos),
-                    Err(e) => errors.push(e),
+                let before = journal.undos.len();
+                if let Err(e) = engine::apply(a, &mut journal.undos) {
+                    errors.push(e);
+                }
+                // Журнал пишется сразу: если WinForge закроют или ПК выключится
+                // посреди работы, уже сделанное останется обратимым.
+                if journal.undos.len() > before {
+                    match journal.save() {
+                        Ok(path) => saved = Some(path),
+                        Err(e) => {
+                            errors.push(match l {
+                                Lang::Uk => format!("журнал відкату не записано: {e}"),
+                                Lang::En => format!("the undo journal was not saved: {e}"),
+                            });
+                            set(progress, i, Outcome::Bad(errors.join("; ")));
+                            skip_from(progress, i + 1, units.len(), l);
+                            sys::probe::broadcast_settings();
+                            finish(progress, l.tr(
+                                "Зупинено: журнал відкату не записується. Останню зміну доведеться повернути вручну, решту — на вкладці «Відкат змін».",
+                                "Stopped: the undo journal cannot be written. The last change has to be reverted by hand, the rest on the Undo changes tab.",
+                            ).into());
+                            return;
+                        }
+                    }
                 }
             }
             if errors.is_empty() {
@@ -204,9 +246,7 @@ fn run_apply(progress: &Arc<Mutex<Progress>>, preview: bool, label: String, unit
                 set(progress, i, Outcome::Bad(errors.join("; ")));
                 if guard && i == 0 {
                     // Без точки восстановления систему не трогаем.
-                    for j in 1..units.len() {
-                        set(progress, j, Outcome::Warn(l.tr("не застосовано", "not applied").into()));
-                    }
+                    skip_from(progress, 1, units.len(), l);
                     finish(
                         progress,
                         l.tr(
@@ -230,7 +270,6 @@ fn run_apply(progress: &Arc<Mutex<Progress>>, preview: bool, label: String, unit
             },
         );
     } else {
-        let saved = if journal.undos.is_empty() { None } else { journal.save().ok() };
         let mut summary = match saved {
             Some(path) => match l {
                 Lang::Uk => format!("Застосовано: {changed}, помилок: {failed}. Журнал відкату: {}", path.display()),
@@ -284,3 +323,80 @@ pub fn fmt_bytes(bytes: u64, l: Lang) -> String {
     }
 }
 
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::sys::reg::{self, Root};
+
+    fn reg_unit(key: &str, name: &str) -> Unit {
+        Unit {
+            label: name.into(),
+            actions: vec![Action {
+                reg: Some(format!(r"HKCU\{key}")),
+                name: Some(name.into()),
+                dword: Some(1),
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn apply(label: &str, units: Vec<Unit>) -> Progress {
+        let p = Arc::new(Mutex::new(Progress::new(false, units.iter().map(|u| u.label.clone()).collect())));
+        run_apply(&p, false, label.into(), units, false, Lang::En);
+        let out = p.lock().unwrap().clone();
+        out
+    }
+
+    /// Журнал уже на диске, когда следующий шаг только начинается, и откатывается целиком.
+    #[test]
+    #[ignore = "пишет во временный ключ HKCU и папку журналов"]
+    fn journal_is_on_disk_after_every_change() {
+        let label = format!("test-journal-{}", std::process::id());
+        let key = format!(r"Software\WinForge-{label}");
+        let find = |label: &str| sys::list_journals().into_iter().find(|(_, j)| j.label == label);
+        // Второй шаг — команда, которая сама ищет журнал с записью первого шага.
+        let probe = Unit {
+            label: "probe".into(),
+            actions: vec![Action {
+                run: Some(format!(r#"findstr /m /c:"{label}" "{}\wf-*.toml" >nul"#, sys::backup_dir().display())),
+                ..Default::default()
+            }],
+        };
+        let p = apply(&label, vec![reg_unit(&key, "a"), probe, reg_unit(&key, "b")]);
+        let (path, journal) = find(&label).expect("журнал записан");
+        let (ok, errors) = sys::rollback(&journal, Lang::En, |_, _, _| {});
+        let left = reg::key_exists(Root::Hkcu, &key);
+        let _ = std::fs::remove_file(&path);
+        for s in &p.steps {
+            assert!(matches!(s.outcome, Outcome::Good(_)), "{}", s.label);
+        }
+        assert_eq!((ok, errors.len(), left), (3, 0, false), "{errors:?}");
+    }
+
+    /// Журнал писать некуда — система не меняется. Проверяет дочерний процесс с
+    /// подставной LOCALAPPDATA: переменные среды общие для всех тестов.
+    #[test]
+    #[ignore = "запускает копию тестов"]
+    fn nothing_changes_without_a_journal() {
+        const VAR: &str = "WF_TEST_NO_JOURNAL";
+        if let Ok(key) = std::env::var(VAR) {
+            let p = apply("x", vec![reg_unit(&key, "a"), reg_unit(&key, "b")]);
+            assert!(p.finished && p.summary.starts_with("Nothing was changed"), "{}", p.summary);
+            assert!(p.steps.iter().all(|s| matches!(s.outcome, Outcome::Warn(_))));
+            assert!(!reg::key_exists(Root::Hkcu, &key));
+            return;
+        }
+        // Вместо папки — файл: создать в нём ничего нельзя.
+        let file = std::env::temp_dir().join(format!("wf-nojournal-{}", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "run::tests::nothing_changes_without_a_journal"])
+            .env(VAR, format!(r"Software\WinForge-nojournal-{}", std::process::id()))
+            .env("LOCALAPPDATA", &file)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+}

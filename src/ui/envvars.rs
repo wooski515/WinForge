@@ -6,7 +6,7 @@ use crate::app::WinForgeApp;
 use crate::i18n::Lang;
 use crate::theme::*;
 use crate::sys::{self, probe};
-use crate::tools::{duplicate_flags, normalize_path, PathEntry, PathScope};
+use crate::tools::{duplicate_flags, merge_path, normalize_path, PathEntry, PathScope};
 use crate::widgets;
 
 enum PathAction {
@@ -21,20 +21,23 @@ enum PathAction {
 }
 
 impl WinForgeApp {
+    /// Другая вкладка открыта, несохранённых правок нет — при возвращении PATH
+    /// читается заново: за это время его могла изменить установка программы.
+    pub fn forget_path_when_left(&mut self) {
+        let t = &mut self.tools;
+        if t.path_loaded
+            && self.tab != crate::app::Tab::EnvVars
+            && t.path_user == t.path_user_saved
+            && t.path_system == t.path_system_saved
+        {
+            t.path_loaded = false;
+        }
+    }
+
     /// Читает реальный PATH пользователя и системы из реестра.
     fn reload_path(&mut self) {
-        let load = |system: bool| -> Vec<PathEntry> {
-            probe::read_path(system)
-                .into_iter()
-                .map(|(path, missing)| PathEntry {
-                    path,
-                    missing,
-                    added: false,
-                })
-                .collect()
-        };
-        self.tools.path_user = load(false);
-        self.tools.path_system = load(true);
+        self.tools.path_user = load_path(false);
+        self.tools.path_system = load_path(true);
         self.tools.path_user_saved = self.tools.path_user.clone();
         self.tools.path_system_saved = self.tools.path_system.clone();
         self.tools.path_loaded = true;
@@ -304,13 +307,25 @@ impl WinForgeApp {
             }
             PathAction::Save => {
                 let system = self.tools.path_scope == PathScope::System;
-                let paths: Vec<String> = self.path_list().iter().map(|e| e.path.clone()).collect();
-                match probe::write_path(system, &paths) {
+                let list = |entries: &[PathEntry]| -> Vec<String> { entries.iter().map(|e| e.path.clone()).collect() };
+                let opened = list(self.path_saved());
+                let edited = list(self.path_list());
+                let now = list(&load_path(system));
+                // Пустой ответ вместо прежнего списка — скорее сбой чтения, чем правда:
+                // записать поверх него значило бы потерять PATH.
+                // Системный PATH пустым не бывает вовсе.
+                let merged = merge_path(&opened, &edited, &now);
+                let result = if now.is_empty() && (system || !opened.is_empty()) {
+                    Err(l.tr("PATH не вдалося прочитати з реєстру", "PATH could not be read from the registry").to_owned())
+                } else if merged.is_empty() {
+                    Err(l.tr("список порожній, а без PATH програми не запустяться", "the list is empty, and programs need PATH").to_owned())
+                } else {
+                    probe::write_path(system, &merged)
+                };
+                match result {
                     Ok(()) => {
-                        for entry in self.path_list().iter_mut() {
-                            entry.added = false;
-                        }
-                        let current = self.path_list().clone();
+                        let current = load_path(system);
+                        *self.path_list() = current.clone();
                         match self.tools.path_scope {
                             PathScope::User => self.tools.path_user_saved = current,
                             PathScope::System => self.tools.path_system_saved = current,
@@ -338,6 +353,13 @@ impl WinForgeApp {
             self.notify(ui.ctx(), msg);
         }
     }
+}
+
+fn load_path(system: bool) -> Vec<PathEntry> {
+    probe::read_path(system)
+        .into_iter()
+        .map(|(path, missing)| PathEntry { path, missing, added: false })
+        .collect()
 }
 
 fn removed_message(l: Lang, removed: usize) -> String {

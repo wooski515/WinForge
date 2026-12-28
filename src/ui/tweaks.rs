@@ -186,6 +186,11 @@ impl WinForgeApp {
                     let hw = self.hw_warning(&tweak.avoid);
                     let description = match hw {
                         Some(w) => format!("⚠ {w} · {}", tweak.description.get(l)),
+                        None if tweak.manual_only() => format!(
+                            "{} · {}",
+                            l.tr("Лише вручну, WinForge цього не робить", "By hand only, WinForge does not do this"),
+                            tweak.description.get(l)
+                        ),
                         None => tweak.description.get(l).to_owned(),
                     };
                     let response = widgets::setting_row(
@@ -202,6 +207,7 @@ impl WinForgeApp {
                             tweak.name.get(l),
                             &description,
                             &tweak.details,
+                            tweak.manual_only(),
                             tweak.warning.as_ref().map(|w| w.get(l)),
                             tweak.recommended,
                         )
@@ -312,6 +318,7 @@ impl WinForgeApp {
                         t.name.get(l),
                         t.description.get(l),
                         &t.details,
+                        t.manual_only(),
                         t.warning.as_ref().map(|w| w.get(l)),
                         t.recommended,
                     );
@@ -437,6 +444,7 @@ impl WinForgeApp {
                         a.name.get(l),
                         &format!("{package_label}: {}", a.package.get(l)),
                         &[],
+                        false,
                         a.warning.as_ref().map(|w| w.get(l)),
                         a.recommended,
                     );

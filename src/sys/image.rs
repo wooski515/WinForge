@@ -12,6 +12,7 @@
 //! PowerShell-скрипт с правами администратора.
 
 use crate::catalog::{Action, ActionKind};
+use crate::sys::ps_quote;
 use crate::sys::reg::{self, Root};
 
 /// Папка WinForge в устанавливаемой системе.
@@ -244,11 +245,6 @@ impl Unattend {
 // Строки reg.exe
 // ---------------------------------------------------------------------------
 
-/// Строка в одинарных кавычках PowerShell (буквальная, без подстановок).
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 /// Строка в двойных кавычках для .cmd: `%` удваивается, `"` экранируется для reg.exe.
 fn bat_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('%', "%%").replace('"', "\\\""))
@@ -318,6 +314,9 @@ fn map_setup(path: &str) -> Option<String> {
         Root::Hklm => format!("HKLM\\{sub}"),
         Root::Hkcu => format!("{DEFAULT_USER_HIVE}\\{sub}"),
         Root::Hkcr => format!("HKLM\\SOFTWARE\\Classes\\{sub}"),
+        // Экран входа (профиль SYSTEM): specialize работает от его имени, пишем как есть.
+        // Остальные ветки HKU — конкретные пользователи этого ПК, в новой системе их нет.
+        Root::Hku if sub.to_lowercase().starts_with(".default\\") => format!("HKU\\{sub}"),
         Root::Hku => return None,
     })
 }
@@ -497,6 +496,44 @@ pub fn secrets_scrub_logon_line() -> String {
     format!("powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}", encode_ps(SECRETS_SCRUB))
 }
 
+/// Копии файла ответов, которые установщик оставляет в новой системе.
+const PANTHER_COPIES: [&str; 2] = [PANTHER_UNATTEND, r"C:\Windows\Panther\unattend-original.xml"];
+
+/// Стирает пароль учётной записи из копий файла ответов. Windows сама чистит только
+/// `unattend.xml`, а `unattend-original.xml` остаётся с открытым паролем, и прочитать
+/// его может любой пользователь.
+fn account_password_scrub(paths: &[&str]) -> String {
+    let list = paths.iter().map(|p| ps_quote(p)).collect::<Vec<_>>().join(", ");
+    format!(
+        "foreach ($p in @({list})) {{ if (-not (Test-Path -LiteralPath $p)) {{ continue }}; \
+         try {{ $x = [xml]::new(); $x.Load($p); \
+         $n = @($x.GetElementsByTagName('Password') | Where-Object {{ $_.InnerText -and $_.InnerText -ne '*SENSITIVE*DATA*DELETED*' }}); \
+         foreach ($f in $n) {{ $f.InnerText = '*SENSITIVE*DATA*DELETED*' }}; \
+         if ($n.Count -gt 0) {{ $x.Save($p) }} }} catch {{ }} }}"
+    )
+}
+
+/// Строка first-logon.cmd, которая стирает пароль учётной записи. Только при первом входе:
+/// в specialize пароль ещё нужен — учётная запись создаётся позже, в oobeSystem.
+pub fn account_scrub_logon_line() -> String {
+    format!(
+        "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {}",
+        encode_ps(&account_password_scrub(&PANTHER_COPIES))
+    )
+}
+
+/// Строки first-logon.cmd, которые выключают уже сработавший автовход. Второй раз
+/// Windows и сама не войдёт, но до следующей загрузки пароль остаётся в реестре
+/// открытым текстом (DefaultPassword) — стираем его сразу.
+pub fn autologon_off_line() -> String {
+    let key = r#""HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon""#;
+    format!(
+        "reg add {key} /v AutoAdminLogon /t REG_SZ /d 0 /f >nul 2>&1\r\n\
+         reg delete {key} /v DefaultPassword /f >nul 2>&1\r\n\
+         reg delete {key} /v AutoLogonCount /f >nul 2>&1"
+    )
+}
+
 /// Профиль Wi-Fi для `netsh wlan add profile` (WPA2-Personal или открытая сеть).
 pub fn wifi_profile_xml(ssid: &str, password: &str) -> String {
     let name = xml_escape(ssid);
@@ -629,11 +666,15 @@ pub fn specialize_script_with(
     }
     if opts.wifi {
         // Профиль — для всех пользователей. Файл с паролем стирается сразу.
+        // Служба Wi-Fi во время установки может ещё не работать, а netsh без неё отказывает.
+        // Ждём недолго: без адаптера служба не запустится вовсе.
         // Копии файла ответов установщик потом переписывает заново, поэтому их
         // чистит ещё и первый вход (secrets_scrub_logon_line).
         s.push_str(&format!(
             "\r\nLog 'Wi-Fi profile...'\r\n\
              $wifi = {}\r\n\
+             & sc.exe start wlansvc 2>&1 | Out-Null\r\n\
+             for ($i = 0; $i -lt 15 -and (Get-Service wlansvc -ErrorAction SilentlyContinue).Status -ne 'Running'; $i++) {{ Start-Sleep 1 }}\r\n\
              $out = & netsh.exe wlan add profile \"filename=$wifi\" user=all 2>&1\r\n\
              Log \"   $($out -join ' ')\"\r\n\
              Remove-Item -LiteralPath $wifi -Force -ErrorAction SilentlyContinue\r\n",
@@ -873,12 +914,7 @@ pub fn setup_apps_script(apps: &[WingetInstall], custom: &[CustomInstall], delet
     }
     for c in custom {
         let (file, download) = if crate::sys::installer::is_url(&c.value) {
-            let ext = if c.value.to_lowercase().split(['?', '#']).next().unwrap_or("").ends_with(".msi") {
-                "msi"
-            } else {
-                "exe"
-            };
-            let file = sanitize_file(&c.name).trim_end_matches(".exe").to_owned() + "." + ext;
+            let file = sanitize_file(&c.name).trim_end_matches(".exe").to_owned() + "." + url_extension(&c.value);
             (file, c.value.trim().to_owned())
         } else {
             (c.value.clone(), String::new())
@@ -902,6 +938,126 @@ pub fn setup_apps_script(apps: &[WingetInstall], custom: &[CustomInstall], delet
          Log 'WinForge: app setup finished'\r\n",
     );
     s
+}
+
+/// Свой установщик на этой Windows (PowerShell): файл или ссылка, .exe/.msi/.cmd.
+/// 3010 и 1641 — установлено, нужна перезагрузка: это успех.
+pub fn live_installer_script(value: &str, args: &str) -> String {
+    let value = value.trim();
+    let (file, download) = if crate::sys::installer::is_url(value) {
+        (format!("setup.{}", url_extension(value)), value)
+    } else {
+        (value.to_owned(), "")
+    };
+    let script = r#"[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$file = [Environment]::ExpandEnvironmentVariables(@FILE@)
+$params = [Environment]::ExpandEnvironmentVariables(@ARGS@)
+$download = @URL@
+$dir = $null
+$err = $null
+try {
+    if ($download) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $dir = Join-Path $env:TEMP ('WinForge-' + [guid]::NewGuid())
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $file = Join-Path $dir $file
+        Invoke-WebRequest -Uri $download -OutFile $file -UseBasicParsing
+    }
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "file not found: $file" }
+    if ($file -like '*.msi') { $p = Start-Process msiexec.exe -ArgumentList ('/i "' + $file + '" ' + $params) -PassThru }
+    elseif ($params) { $p = Start-Process -FilePath $file -ArgumentList $params -PassThru }
+    else { $p = Start-Process -FilePath $file -PassThru }
+    $null = $p.Handle
+    $p.WaitForExit()
+    if ($p.ExitCode -notin 0, 3010, 1641) { $err = 'installer exit code ' + $p.ExitCode }
+} catch { $err = $_.Exception.Message }
+if ($dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+if ($err) { [Console]::Error.WriteLine($err); exit 1 }
+exit 0
+"#;
+    // Подстановка за один проход: путь с «@ARGS@» внутри не должен ничего сломать.
+    let mut out = String::new();
+    for (i, part) in script.split('@').enumerate() {
+        match (i % 2, part) {
+            (1, "FILE") => out.push_str(&ps_quote(&file)),
+            (1, "ARGS") => out.push_str(&ps_quote(args.trim())),
+            (1, "URL") => out.push_str(&ps_quote(download)),
+            _ => out.push_str(part),
+        }
+    }
+    out
+}
+
+/// Расширение установщика по ссылке: msi или exe.
+fn url_extension(url: &str) -> &'static str {
+    if url.to_lowercase().split(['?', '#']).next().unwrap_or("").ends_with(".msi") {
+        "msi"
+    } else {
+        "exe"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Имена пользователя и компьютера
+// ---------------------------------------------------------------------------
+
+/// Что не так с именем. Установщик Windows на недопустимом имени останавливается
+/// с ошибкой посреди установки, поэтому проверяем заранее.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameError {
+    TooLong,
+    BadChar(char),
+    OnlyDigits,
+    EndsWithDot,
+    Reserved,
+    SameAsComputer,
+}
+
+/// Имя компьютера: до 15 байт, без пробелов и знаков, не одни цифры (правила
+/// ComputerName файла ответов). Кодировку байтов Microsoft не уточняет, поэтому
+/// считаем строго — в UTF-8: кириллическая буква занимает два байта.
+pub fn computer_name_error(name: &str) -> Option<NameError> {
+    let name = name.trim();
+    if let Some(c) = name.chars().find(|c| !c.is_alphanumeric() && *c != '-') {
+        return Some(NameError::BadChar(c));
+    }
+    if name.len() > 15 {
+        return Some(NameError::TooLong);
+    }
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
+        return Some(NameError::OnlyDigits);
+    }
+    None
+}
+
+/// Имя локальной учётной записи: до 20 символов, без служебных знаков, не занято
+/// встроенной записью или группой и не совпадает с именем компьютера.
+pub fn user_name_error(name: &str, computer: &str) -> Option<NameError> {
+    const RESERVED: [&str; 17] = [
+        "none", "administrator", "guest", "defaultaccount", "wdagutilityaccount", "system", "network service",
+        "local service", "administrators", "users", "guests", "power users", "адміністратор", "адміністратори",
+        "гість", "гості", "користувачі",
+    ];
+    let name = name.trim();
+    if let Some(c) = name.chars().find(|c| c.is_control() || "\"/\\[]:;|=,+*?<>@%".contains(*c)) {
+        return Some(NameError::BadChar(c));
+    }
+    if name.encode_utf16().count() > 20 {
+        return Some(NameError::TooLong);
+    }
+    if name.ends_with('.') {
+        return Some(NameError::EndsWithDot);
+    }
+    let lower = name.to_lowercase();
+    if RESERVED.contains(&lower.as_str()) {
+        return Some(NameError::Reserved);
+    }
+    if !lower.is_empty() && lower == computer.trim().to_lowercase() {
+        return Some(NameError::SameAsComputer);
+    }
+    None
 }
 
 /// Сколько свободного места нужно для сборки: копия носителя, экспорт
@@ -1101,7 +1257,7 @@ function Step([int]$n, [string]$text) {
 # Свой файл на каждый запуск; журнал не обязателен: если не открылся, сборка идёт.
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $logFile = Join-Path $PSScriptRoot "build-$stamp.log"
-try { Start-Transcript -Path $logFile -Force | Out-Null; Report "LOG $logFile" } catch { Warn "Could not start the build log: $($_.Exception.Message)" }
+try { Start-Transcript -LiteralPath $logFile -Force | Out-Null; Report "LOG $logFile" } catch { Warn "Could not start the build log: $($_.Exception.Message)" }
 # Любая аварийная остановка: причина — в WinForge, журнал закрывается.
 trap {
     $e = $_.Exception
@@ -1111,7 +1267,7 @@ trap {
     if ($e.Message -eq 'Cancelled in WinForge.' -and $cleanup -and $work -and (Split-Path $work -Leaf) -eq 'WinForge-work') {
         try { if ($source) { Dismount-DiskImage -ImagePath $source -ErrorAction SilentlyContinue | Out-Null } } catch {}
         [gc]::Collect(); [gc]::WaitForPendingFinalizers()
-        Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
     Report "ERROR $($e.Message)"
     try { Stop-Transcript | Out-Null } catch {}
@@ -1122,13 +1278,16 @@ trap {
 /// Подготовка и шаги 1–3: остатки прошлых сборок, копия носителя, редакция, файл ответов.
 const BUILD_BODY: &str = r#"$here  = $PSScriptRoot
 $media = Join-Path $work 'media'
-if (-not (Test-Path $source)) { throw "Source ISO not found: $source" }
-if (-not (Test-Path (Join-Path $here 'autounattend.xml'))) { throw 'autounattend.xml not found next to build.ps1. Prepare the build in WinForge again.' }
+if (-not (Test-Path -LiteralPath $source)) { throw "Source ISO not found: $source" }
+if ($target -eq 'iso' -and [IO.Path]::GetFullPath($output) -eq [IO.Path]::GetFullPath($source)) { throw 'The output ISO is the same file as the source ISO. Pick another name for the result.' }
+if (-not (Test-Path -LiteralPath (Join-Path $here 'autounattend.xml'))) { throw 'autounattend.xml not found next to build.ps1. Prepare the build in WinForge again.' }
 
 # Leftovers of an interrupted build. Older WinForge versions mounted the image
 # here and loaded its registry: unmount and remove only our own items.
 $workFull = [IO.Path]::GetFullPath($work).TrimEnd('\')
-function Test-InWork([string]$p) { $p -and [IO.Path]::GetFullPath($p).StartsWith($workFull, [StringComparison]::OrdinalIgnoreCase) }
+function Test-InWork([string]$p) { $p -and ([IO.Path]::GetFullPath($p).TrimEnd('\') + '\').StartsWith($workFull + '\', [StringComparison]::OrdinalIgnoreCase) }
+# The work folder is wiped before and after the build: nothing of yours may live there.
+foreach ($p in $userPaths) { if (Test-InWork $p) { throw "$p is inside the temporary folder $work, which the build clears. Move it elsewhere and prepare the build again." } }
 # reg через cmd: в PowerShell 5 перенаправление stderr внешней программы
 # при ErrorActionPreference=Stop превращается в аварийную остановку.
 foreach ($h in 'HKLM\WF_SOFT', 'HKLM\WF_SYS', 'HKLM\WF_USER') { cmd /c "reg unload $h >nul 2>&1" }
@@ -1139,13 +1298,13 @@ foreach ($m in $stale) {
 }
 if ($stale.Count -gt 0) { cmd /c "dism /Cleanup-Mountpoints >nul 2>&1" }
 $busy = @(Get-WindowsImage -Mounted -ErrorAction SilentlyContinue | Where-Object { Test-InWork $_.Path } | ForEach-Object { [IO.Path]::GetFullPath($_.Path).TrimEnd('\') })
-foreach ($d in @(Get-ChildItem $work -Directory -Filter 'mount*' -ErrorAction SilentlyContinue)) {
+foreach ($d in @(Get-ChildItem -LiteralPath $work -Directory -Filter 'mount*' -ErrorAction SilentlyContinue)) {
     if ($busy -contains $d.FullName.TrimEnd('\')) { Warn "   $($d.FullName) is still in use, it will go away after a restart"; continue }
-    try { Remove-Item $d.FullName -Recurse -Force } catch { Warn "   could not remove the old $($d.FullName): $($_.Exception.Message)" }
+    try { Remove-Item -LiteralPath $d.FullName -Recurse -Force } catch { Warn "   could not remove the old $($d.FullName): $($_.Exception.Message)" }
 }
 foreach ($p in $media, (Join-Path $work 'install.wim')) {
-    if (Test-Path $p) {
-        try { Remove-Item $p -Recurse -Force }
+    if (Test-Path -LiteralPath $p) {
+        try { Remove-Item -LiteralPath $p -Recurse -Force }
         catch { throw "Could not remove the leftover $p ($($_.Exception.Message)). Close other WinForge builds and try again; if that does not help, restart the PC." }
     }
 }
@@ -1173,17 +1332,17 @@ Step 2 'Selecting the edition...'
 Report 'PCT -1'
 $wim = Join-Path $media 'sources\install.wim'
 $esd = Join-Path $media 'sources\install.esd'
-$src = if (Test-Path $wim) { $wim } else { $esd }
+$src = if (Test-Path -LiteralPath $wim) { $wim } else { $esd }
 $all = Get-WindowsImage -ImagePath $src
 $info = $all | Where-Object { $_.ImageName -eq $edition } | Select-Object -First 1
 if (-not $info) { throw "Edition '$edition' not found. Available: $(($all.ImageName) -join ', ')" }
 $newWim = Join-Path $work 'install.wim'
 Export-WindowsImage -SourceImagePath $src -SourceIndex $info.ImageIndex -DestinationImagePath $newWim -CompressionType max | Out-Null
-Remove-Item $wim, $esd -Force -ErrorAction SilentlyContinue
-Move-Item $newWim $wim -Force
+Remove-Item -LiteralPath $wim, $esd -Force -ErrorAction SilentlyContinue
+Move-Item -LiteralPath $newWim -Destination $wim -Force
 
 Step 3 'Adding the answer file with the WinForge tweaks...'
-Copy-Item (Join-Path $here 'autounattend.xml') $media -Force
+Copy-Item -LiteralPath (Join-Path $here 'autounattend.xml') -Destination $media -Force
 "#;
 
 /// Выгрузка драйверов этого ПК в `$WinPEDriver$\ThisPC` носителя. Сначала
@@ -1251,15 +1410,50 @@ $done = $output
 $keepWork = [IO.Path]::GetFullPath($output).StartsWith([IO.Path]::GetFullPath($work), [StringComparison]::OrdinalIgnoreCase)
 "#;
 
+/// Чего стирать нельзя: лежит ли что-то нужное сборке на выбранном диске.
+/// Сверяет буквы и папки монтирования разделов, а для остальных путей — том Windows.
+/// Только чтение, поэтому проверяется тестом на настоящих дисках.
+const PATHS_ON_DISK_FN: &str = r#"function Get-PathsOnDisk([int]$number, [string[]]$paths) {
+    $roots = @(Get-Partition -DiskNumber $number -ErrorAction SilentlyContinue | ForEach-Object { $_.AccessPaths } | Where-Object { $_ })
+    foreach ($p in $paths) {
+        if (-not $p -or $p -match '^https?://') { continue }
+        $full = [IO.Path]::GetFullPath($p)
+        # Этот же ПК через сеть: \\localhost\e$\... — это диск E:.
+        if ($full -match '^\\\\([^\\]+)\\([A-Za-z])\$(\\.*)?$' -and $Matches[1] -in 'localhost', '127.0.0.1', $env:COMPUTERNAME) { $full = $Matches[2] + ':\' + "$($Matches[3])".TrimStart('\') }
+        $hit = @($roots | Where-Object { $full.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+        if (-not $hit) {
+            try { $hit = @((Get-Volume -FilePath $full -ErrorAction Stop | Get-Partition -ErrorAction Stop).DiskNumber) -contains $number } catch {}
+        }
+        if ($hit) { $p }
+    }
+}
+"#;
+
+/// Проверка выбранного диска: в самом начале сборки и ещё раз перед стиранием.
+const USB_GUARD: &str = r#"function Assert-UsbTarget {
+    $d = Get-Disk -Number $usbNumber -ErrorAction Stop
+    if ($d.BusType -ne 'USB' -or $d.IsBoot -or $d.IsSystem) { throw "Disk $usbNumber is not a removable USB drive. Nothing was erased." }
+    if ($usbSerial -and ("$($d.SerialNumber)".Trim() -ne $usbSerial)) { throw 'The USB drive was replaced (serial number differs). Nothing was erased. Pick it again in WinForge.' }
+    if ([math]::Abs([int64]$d.Size - $usbSize) -gt 16MB) { throw 'The USB drive was replaced (size differs). Nothing was erased. Pick it again in WinForge.' }
+    $lost = @(Get-PathsOnDisk $usbNumber (@($work, $PSScriptRoot) + $userPaths))
+    if ($lost.Count -gt 0) { throw "The selected USB drive holds files this build needs: $($lost -join '; '). Nothing was erased. Move them to another drive or pick another USB drive." }
+    $d
+}
+$null = Assert-UsbTarget
+"#;
+
 /// Шаг 4 для флешки. Стирает только проверенный USB-диск и только после «YES»
 /// (в WinForge — перед запуском, тогда скрипт получает -Confirmed).
 const USB_STEP: &str = r#"Step 4 'Writing to the USB drive...'
-$disk = Get-Disk -Number $usbNumber -ErrorAction Stop
-if ($disk.BusType -ne 'USB' -or $disk.IsBoot -or $disk.IsSystem) { throw "Disk $usbNumber is not a removable USB drive. Nothing was erased." }
-if ($usbSerial -and ("$($disk.SerialNumber)".Trim() -ne $usbSerial)) { throw 'The USB drive was replaced (serial number differs). Nothing was erased. Pick it again in WinForge.' }
-if ([math]::Abs([int64]$disk.Size - $usbSize) -gt 16MB) { throw 'The USB drive was replaced (size differs). Nothing was erased. Pick it again in WinForge.' }
-$need = (Get-ChildItem $media -Recurse -File | Measure-Object Length -Sum).Sum + 64MB
-if ($disk.Size -lt $need) { throw ('The USB drive is too small: it needs at least {0:N1} GB.' -f ($need / 1GB)) }
+$disk = Assert-UsbTarget
+# FAT32: UEFI boots from it on any PC. Windows formats FAT32 only up to 32 GB,
+# and a file there must stay under 4 GB (install.wim is split below).
+$size = [math]::Min([int64]$disk.Size - 8MB, 32GB - 8MB)
+$files = @(Get-ChildItem -LiteralPath $media -Recurse -File -Force)
+$need = ($files | Measure-Object Length -Sum).Sum + 64MB
+if ($size -lt $need) { throw ('The build needs {0:N1} GB, but only {1:N1} GB fits on this USB drive (the boot partition is at most 32 GB). Nothing was erased. Use a bigger drive or fewer installers and drivers.' -f ($need / 1GB), ($size / 1GB)) }
+$big = @($files | Where-Object { $_.Length -ge 4GB -and $_.FullName -ne (Join-Path $media 'sources\install.wim') })
+if ($big.Count -gt 0) { throw "These files are over 4 GB and cannot be stored on a bootable USB drive (FAT32): $($big.Name -join ', '). Nothing was erased. Untick them and prepare the build again." }
 Write-Host ''
 Write-Host ('   {0}  ({1:N1} GB, disk {2})' -f $disk.FriendlyName, ($disk.Size / 1GB), $disk.Number) -ForegroundColor Yellow
 if (-not $Confirmed) {
@@ -1268,12 +1462,12 @@ if (-not $Confirmed) {
 }
 Test-Cancel
 Report 'PCT -1'
+$disk = Assert-UsbTarget
 Set-Disk -Number $usbNumber -IsOffline $false -ErrorAction SilentlyContinue
 Set-Disk -Number $usbNumber -IsReadOnly $false -ErrorAction SilentlyContinue
-Clear-Disk -Number $usbNumber -RemoveData -RemoveOEM -Confirm:$false
+# A blank drive (RAW) has nothing to clear, and Clear-Disk refuses it.
+if ($disk.PartitionStyle -ne 'RAW') { Clear-Disk -Number $usbNumber -RemoveData -RemoveOEM -Confirm:$false }
 Initialize-Disk -Number $usbNumber -PartitionStyle MBR -ErrorAction SilentlyContinue
-# FAT32: UEFI boots from it on any PC. Format-Volume makes FAT32 only up to 32 GB.
-$size = [math]::Min([int64]$disk.Size - 8MB, 32GB - 8MB)
 $part = New-Partition -DiskNumber $usbNumber -Size $size -IsActive -AssignDriveLetter
 Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel 'WINFORGE' -Confirm:$false | Out-Null
 for ($i = 0; $i -lt 20 -and -not $part.DriveLetter; $i++) { Start-Sleep -Milliseconds 500; $part = Get-Partition -DiskNumber $usbNumber -PartitionNumber $part.PartitionNumber }
@@ -1323,8 +1517,8 @@ $keepWork = $false
 /// Конец build.ps1: уборка рабочей папки и итог для WinForge.
 const BUILD_TAIL: &str = r#"if ($cleanup -and -not $keepWork) {
     [gc]::Collect(); [gc]::WaitForPendingFinalizers()
-    Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
-    if (Test-Path $work) { Warn "Some temporary files are still in use and stay in $work. The next build removes them." }
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $work) { Warn "Some temporary files are still in use and stay in $work. The next build removes them." }
     else { Write-Host 'Temporary build files removed.' }
 }
 Report "DONE $done"
@@ -1360,6 +1554,18 @@ pub fn build_script(b: &BuildInput) -> String {
         }
         None => s.push_str("$target    = 'iso'\r\n"),
     }
+    // Файлы пользователя, которые нужны сборке: их нельзя ни стереть, ни держать в рабочей папке.
+    let user_paths: Vec<String> = [b.source_iso, b.drivers.trim()]
+        .into_iter()
+        .chain(b.installers.iter().map(|(from, _)| from.as_str()))
+        .filter(|p| !p.is_empty())
+        .map(ps_quote)
+        .collect();
+    s.push_str(&format!("$userPaths = @({})\r\n", user_paths.join(", ")));
+    if b.usb.is_some() {
+        s.push_str(&crlf(PATHS_ON_DISK_FN));
+        s.push_str(&crlf(USB_GUARD));
+    }
     s.push_str(&crlf(HELPERS_CS));
     s.push_str(&crlf(NEW_BOOT_ISO_FN));
     s.push_str(&crlf(BUILD_BODY));
@@ -1367,7 +1573,7 @@ pub fn build_script(b: &BuildInput) -> String {
         // Установщик сам берёт драйверы из папки $WinPEDriver$ в корне носителя.
         s.push_str(&format!("$drivers = {}\r\n", ps_quote(b.drivers.trim())));
         s.push_str(&crlf(
-            "if (Test-Path $drivers) {\n\
+            "if (Test-Path -LiteralPath $drivers) {\n\
              \x20   Write-Host '   + drivers ($WinPEDriver$)'\n\
              \x20   $mb = [math]::Round(((Get-ChildItem -LiteralPath $drivers -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum) / 1MB)\n\
              \x20   if ($mb -gt 400) { Warn \"   the drivers folder is $mb MB: Setup keeps it in a small RAM disk and may stop with error 0x80070070. Keep only network and disk drivers there.\" }\n\
@@ -1724,6 +1930,55 @@ mod tests {
     }
 
     #[test]
+    fn autologon_is_switched_off_at_first_logon() {
+        let s = first_logon_script(&[autologon_off_line()]);
+        let key = r#""HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon""#;
+        assert!(s.contains(&format!("\r\nreg add {key} /v AutoAdminLogon /t REG_SZ /d 0 /f >nul 2>&1\r\n")), "{s}");
+        assert!(s.contains(&format!("\r\nreg delete {key} /v DefaultPassword /f >nul 2>&1\r\n")), "{s}");
+        assert!(s.contains(&format!("\r\nreg delete {key} /v AutoLogonCount /f >nul 2>&1\r\n")), "{s}");
+    }
+
+    #[test]
+    fn account_password_is_scrubbed_only_at_first_logon() {
+        let scrub = account_password_scrub(&PANTHER_COPIES);
+        assert!(scrub.contains(r"'C:\Windows\Panther\unattend.xml', 'C:\Windows\Panther\unattend-original.xml'"));
+        let line = account_scrub_logon_line();
+        assert!(line.ends_with(&encode_ps(&scrub)));
+        // Предел длины строки cmd.exe.
+        assert!(line.len() < 8000, "{}", line.len());
+        // В specialize пароль трогать нельзя: учётной записи ещё нет.
+        let all = SpecializeOptions { wifi: true, product_key: true, ..Default::default() };
+        assert!(!specialize_script_with(&[], &[], &[], &all).contains("GetElementsByTagName('Password')"));
+    }
+
+    #[test]
+    #[ignore = "запускает powershell.exe"]
+    fn account_password_scrub_cleans_a_real_answer_file() {
+        let dir = std::env::temp_dir().join(format!("wf scrub ’[x] {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("unattend-original.xml");
+        let gone = dir.join("missing.xml");
+        let u = Unattend {
+            local_account: true,
+            auto_login: true,
+            username: "Tester".into(),
+            password: "p<&>'ass".into(),
+            ..sample_unattend(Vec::new())
+        };
+        let before = u.xml();
+        assert_eq!(before.matches("p&lt;&amp;&gt;").count(), 2, "{before}");
+        std::fs::write(&file, &before).unwrap();
+        let script = account_password_scrub(&[gone.to_str().unwrap(), file.to_str().unwrap()]);
+        let ok = crate::sys::engine::os::run("powershell", &script);
+        let after = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok.is_ok(), "{ok:?}");
+        assert!(!after.contains("p&lt;&amp;"), "{after}");
+        assert_eq!(after.matches("*SENSITIVE*DATA*DELETED*").count(), 2, "{after}");
+        assert!(after.contains("Tester") && after.trim_end().ends_with("</unattend>"));
+    }
+
+    #[test]
     fn product_key_never_lands_in_the_script() {
         let s = specialize_script_with(
             &[],
@@ -1892,7 +2147,7 @@ mod tests {
         assert!(s.find("is in use by another program").unwrap() < s.find("Step 1 ").unwrap());
         // Отмена убирает недокопированную рабочую папку (только свою WinForge-work).
         let trap = s.find("trap {").unwrap();
-        let removal = s[trap..].find("Remove-Item $work -Recurse").map(|i| i + trap).unwrap();
+        let removal = s[trap..].find("Remove-Item -LiteralPath $work -Recurse").map(|i| i + trap).unwrap();
         assert!(s[trap..removal].contains("(Split-Path $work -Leaf) -eq 'WinForge-work'"));
         // trap читает $work и $cleanup в момент ошибки: они должны быть заданы до первого шага.
         let step1 = s.find("Step 1 ").unwrap();
@@ -1903,7 +2158,7 @@ mod tests {
         assert!(s.contains("$image.UDFRevision = 0x102"));
         // Окно сборки остаётся открытым: IMAPI2 обязан отпустить файлы media.
         assert!(s.contains("FinalReleaseComObject"));
-        assert!(s.contains("if (Test-Path $work) { Warn "), "об удалении — только если папки правда нет");
+        assert!(s.contains("if (Test-Path -LiteralPath $work) { Warn "), "об удалении — только если папки правда нет");
         assert!(!s.contains("Clear-Disk"), "в режиме ISO диски не трогаются");
         // here-string C# закрывается с начала строки, иначе PowerShell его не поймёт.
         assert!(s.contains("\r\n'@\r\n"));
@@ -1913,11 +2168,11 @@ mod tests {
         for gone in ["Mount-WindowsImage", "reg load", "/Image:", "Remove-ProvisionedAppxPackage", "Add-WindowsDriver"] {
             assert!(!s.contains(gone), "{gone} больше не нужен");
         }
-        assert!(s.contains("Copy-Item (Join-Path $here 'autounattend.xml') $media"));
-        assert!(s.contains("Move-Item $newWim $wim -Force"));
+        assert!(s.contains("Copy-Item -LiteralPath (Join-Path $here 'autounattend.xml') -Destination $media"));
+        assert!(s.contains("Move-Item -LiteralPath $newWim -Destination $wim -Force"));
         // Журнал свой на каждый запуск, не обязателен и закрывается при ошибке.
         assert!(!s.contains("'build.log'"), "общий build.log мог держать открытым прошлый запуск");
-        assert!(s.contains("try { Start-Transcript -Path $logFile"));
+        assert!(s.contains("try { Start-Transcript -LiteralPath $logFile"));
         assert!(s.contains("Report \"ERROR $($e.Message)\""), "причина остановки — в WinForge");
         assert!(s.contains("Report \"DONE $done\""));
         // Запуск из WinForge: файл прогресса, отмена, подтверждение для флешки.
@@ -2028,7 +2283,15 @@ mod tests {
         assert!(s.contains("$usbNumber = 3"));
         assert!(s.contains("$usbSerial = 'AA12''BB'"), "серийный номер экранирован");
         assert!(s.contains("$usbSize   = 31914983424"));
-        assert!(s.contains("$disk.BusType -ne 'USB'"));
+        assert!(s.contains("$d.BusType -ne 'USB'"));
+        // Нужные сборке файлы на этом диске — отказ ещё до первого шага…
+        assert!(s.contains(r"$userPaths = @('D:\Win11.iso'"), "{}", s.lines().find(|l| l.starts_with("$userPaths")).unwrap());
+        assert!(s.find("\r\n$null = Assert-UsbTarget").unwrap() < s.find("Step 1 ").unwrap());
+        // …и ещё раз непосредственно перед стиранием, как и размеры файлов.
+        let erase = s.find("{ Clear-Disk ").unwrap();
+        assert!(s[..erase].rfind("$disk = Assert-UsbTarget").unwrap() > s.find("Type YES").unwrap());
+        assert!(s.find("are over 4 GB").unwrap() < erase && s.find("at most 32 GB").unwrap() < erase);
+        assert!(!sample_build(false, "").contains("Assert-UsbTarget"));
         assert!(s.contains("Split-WindowsImage"));
         assert!(s.contains("bootsect.exe"));
         assert!(!s.contains("New-BootIso -Source $media"), "ISO не собирается");
@@ -2036,11 +2299,175 @@ mod tests {
         assert!(s.contains("if (-not $Confirmed) {"), "YES в окне — только без подтверждения в WinForge");
         assert!(s.contains("[WfCopy]::Tree($media, \"$usb\\\", [string[]]@('install.wim'))"));
         let confirm = s.find("Type YES").unwrap();
-        let checks = s.find("$disk.BusType -ne 'USB'").unwrap();
+        let checks = s.find("$disk = Assert-UsbTarget").unwrap();
         for destructive in ["Clear-Disk", "Initialize-Disk", "New-Partition", "Format-Volume"] {
             let at = s.find(destructive).unwrap();
             assert!(checks < at && confirm < at, "{destructive} до проверок/подтверждения");
         }
+    }
+
+    /// Запускает текст как .ps1 в PowerShell 5.1: (успех, stdout + stderr).
+    fn run_ps1(name: &str, script: &str) -> (bool, String) {
+        let path = std::env::temp_dir().join(format!("wf-{name}-{}.ps1", std::process::id()));
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(b"[Console]::OutputEncoding = [Text.Encoding]::UTF8\r\n");
+        bytes.extend_from_slice(script.as_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), text)
+    }
+
+    /// Настоящий поиск нужных файлов на настоящих дисках. Только чтение.
+    #[test]
+    #[ignore = "запускает powershell.exe"]
+    fn files_on_the_target_disk_are_found() {
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\r\n{PATHS_ON_DISK_FN}\r\n\
+             $sys = (Get-Partition -DriveLetter $env:SystemDrive[0]).DiskNumber\r\n\
+             'SYS=' + (@(Get-PathsOnDisk $sys @('', \"$env:SystemDrive\\no [such] ’file.iso\", $env:SystemRoot)) -join '|')\r\n\
+             'UNC=' + @(Get-PathsOnDisk $sys @(\"\\\\localhost\\$($env:SystemDrive[0])`$\\x.iso\", '\\\\other-pc\\c$\\x.iso')).Count\r\n\
+             'NONE=' + (@(Get-PathsOnDisk 9999 @($env:SystemRoot, 'https://example.com/a.exe')) -join '|')\r\n"
+        );
+        let (ok, text) = run_ps1("ondisk", &script);
+        assert!(ok, "{text}");
+        let line = |p: &str| text.lines().find(|l| l.starts_with(p)).unwrap().trim().to_lowercase();
+        assert!(line("SYS=").contains("no [such] ’file.iso|") && line("SYS=").ends_with("windows"), "{text}");
+        assert_eq!(line("NONE="), "none=", "{text}");
+        assert_eq!(line("UNC="), "unc=1", "{text}");
+    }
+
+    /// Рабочая папка со скобками и апострофом: остатки убираются, папка media создаётся,
+    /// соседи с похожим именем не тронуты.
+    #[test]
+    #[ignore = "запускает powershell.exe"]
+    fn work_folder_with_brackets_is_cleaned() {
+        let base = std::env::temp_dir().join(format!("wf [x] Комп’ютер {}", std::process::id()));
+        let work = base.join("WinForge-work");
+        let near = base.join("WinForge-work2");
+        for d in [work.join("media").join("old"), work.join("mount1"), near.clone()] {
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("f.txt"), "x").unwrap();
+        }
+        let cut = |from: &str, to: &str| {
+            let a = BUILD_BODY.find(from).unwrap();
+            &BUILD_BODY[a..a + BUILD_BODY[a..].find(to).unwrap()]
+        };
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\r\nfunction Warn($m) {{ \"WARN $m\" }}\r\nfunction Report($m) {{ $m }}\r\n\
+             $work = {}\r\n$media = Join-Path $work 'media'\r\n$busy = @()\r\n$userPaths = @({})\r\n{}\r\n{}\r\n\
+             'MEDIA=' + (Test-Path -LiteralPath $media) + ' ' + @(Get-ChildItem -LiteralPath $media).Count\r\n\
+             'MOUNT=' + (Test-Path -LiteralPath (Join-Path $work 'mount1'))\r\n\
+             $cleanup = $true; $keepWork = $false; $done = 'x'\r\n{BUILD_TAIL}\r\n'WORK=' + (Test-Path -LiteralPath $work)\r\n",
+            ps_quote(work.to_str().unwrap()),
+            ps_quote(near.join("f.txt").to_str().unwrap()),
+            cut("$workFull =", "# reg через cmd"),
+            cut("foreach ($d in @(Get-ChildItem -LiteralPath $work", "# Готовый ISO"),
+        );
+        let (ok, text) = run_ps1("brackets", &script);
+        let near_ok = near.join("f.txt").exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(ok && near_ok, "{text}");
+        for want in ["MEDIA=True 0", "MOUNT=False", "WORK=False"] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        assert!(!text.contains("WARN"), "{text}");
+        // Файл пользователя внутри рабочей папки — отказ.
+        let script = format!(
+            "$work = 'D:\\W\\WinForge-work'\r\n$userPaths = @('D:\\W\\winforge-work\\my.iso')\r\n{}",
+            cut("$workFull =", "# reg через cmd")
+        );
+        let (ok, text) = run_ps1("inside", &script);
+        assert!(!ok && text.contains("my.iso is inside"), "{text}");
+    }
+
+    /// Свой установщик на этой Windows: путь со скобками и апострофом, коды выхода, ссылка.
+    #[test]
+    #[ignore = "запускает powershell.exe"]
+    fn live_installer_reports_the_real_result() {
+        use crate::sys::engine::os::run;
+        let dir = std::env::temp_dir().join(format!("wf inst [x] Комп’ютер {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sys = std::env::var("SystemRoot").unwrap();
+        let exe = dir.join("my setup.exe");
+        std::fs::copy(format!(r"{sys}\System32\cmd.exe"), &exe).unwrap();
+        let exe = exe.to_str().unwrap();
+        let mark = dir.join("mark.txt");
+        let ok = run("powershell", &live_installer_script(exe, &format!("/c echo \"a b\">\"{}\"", mark.display())));
+        let written = std::fs::read_to_string(&mark).unwrap_or_default();
+        let reboot = run("powershell", &live_installer_script(exe, "/c exit 3010"));
+        let failed = run("powershell", &live_installer_script(exe, "/c exit 5"));
+        let missing = run("powershell", &live_installer_script(dir.join("нет.exe").to_str().unwrap(), ""));
+        // Ссылка: маленький сервер на этом же ПК отдаёт where.exe.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/tool.exe?x=1", server.local_addr().unwrap().port());
+        let body = std::fs::read(format!(r"{sys}\System32\where.exe")).unwrap();
+        let serve = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut s, _) = server.accept().unwrap();
+            let _ = s.read(&mut [0u8; 4096]);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(&body);
+        });
+        let by_url = run("powershell", &live_installer_script(&url, "cmd.exe"));
+        let _ = serve.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok.is_ok(), "{ok:?}");
+        assert_eq!(written.trim(), "\"a b\"");
+        assert!(reboot.is_ok(), "{reboot:?}");
+        assert!(failed.as_ref().unwrap_err().contains("installer exit code 5"), "{failed:?}");
+        assert!(missing.as_ref().unwrap_err().contains("нет.exe"), "{missing:?}");
+        assert!(by_url.is_ok(), "{by_url:?}");
+    }
+
+    /// Имена проверяются по правилам файла ответов Windows.
+    #[test]
+    fn names_windows_setup_rejects() {
+        use NameError as E;
+        for good in ["MY-PC", "", "1PC", "ПК-1", "ABCDEFGHIJKLMNO", " HOME "] {
+            assert_eq!(computer_name_error(good), None, "{good}");
+        }
+        for (bad, e) in [
+            ("ABCDEFGHIJKLMNOP", E::TooLong),
+            ("КОМПЮТЕР", E::TooLong),
+            ("My PC", E::BadChar(' ')),
+            ("a_b", E::BadChar('_')),
+            ("Комп’", E::BadChar('’')),
+            ("12345", E::OnlyDigits),
+        ] {
+            assert_eq!(computer_name_error(bad), Some(e), "{bad}");
+        }
+        for good in ["User", "", "Іван Петренко", "a.b_c-d", "Комп’ютер"] {
+            assert_eq!(user_name_error(good, "MY-PC"), None, "{good}");
+        }
+        for (bad, e) in [
+            ("a@b", E::BadChar('@')),
+            ("a/b", E::BadChar('/')),
+            ("abcdefghijklmnopqrstu", E::TooLong),
+            ("Ivan.", E::EndsWithDot),
+            ("administrator", E::Reserved),
+            ("Гості", E::Reserved),
+            ("my-pc", E::SameAsComputer),
+        ] {
+            assert_eq!(user_name_error(bad, "MY-PC"), Some(e), "{bad}");
+        }
+    }
+
+    /// NumLock на экране входа: HKU\.DEFAULT пишется как есть, чужие профили — нет.
+    #[test]
+    fn sign_in_screen_settings_reach_the_image() {
+        let mut a = reg_action(r"HKU\.DEFAULT\Control Panel\Keyboard", "InitialKeyboardIndicators");
+        a.dword = None;
+        a.sz = Some("2".into());
+        let line = setup_reg_line(&a).unwrap();
+        assert!(line.contains(r"'HKU\.DEFAULT\Control Panel\Keyboard'"), "{line}");
+        a.reg = Some(r"HKU\S-1-5-21-1\Software".into());
+        assert!(setup_reg_line(&a).is_none());
     }
 
     /// Проценты нарезки считаются в настоящем PowerShell 5.1 на install.wim больше 2 ГБ
@@ -2094,6 +2521,7 @@ mod tests {
             r#"x="a b""#,
             r"C:\Program Files\",
             r#""%1" %*"#,
+            r#"C:\Комп’ютер\‘a‚b‛ "x""#,
             "simple value",
         ];
         let key = format!(r"HKCU\Software\WinForgeTest{}", std::process::id());
